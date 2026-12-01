@@ -30,6 +30,7 @@ pre{max-height:240px;overflow:auto;background:#8881;padding:8px;border-radius:6p
 .found .name{font-weight:600;overflow:hidden;text-overflow:ellipsis}
 .chips{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
 .chip{display:inline-flex;align-items:center;gap:4px;padding:2px 4px 2px 10px;border-radius:12px;background:#2a6fdb22;font-size:12px}
+.chip.new{background:#c98a1b22}
 .chip button{border:0;background:transparent;padding:0 4px;font-size:12px;opacity:.7}
 .chips select{width:auto;padding:2px 6px;font-size:12px}
 .acts{display:flex;gap:6px}
@@ -121,12 +122,16 @@ function renderFound(){
   }
   $('found').innerHTML=found.map((d,di)=>{
     const mine=bridgesOf(d);
-    const free=cfg.bridges.map((b,i)=>[b,i]).filter(([b])=>!(b.kiosks||[]).some(k=>same(k,d)));
+    // Bridges that still hold this kiosk under its old id: offered to take over, not to add again.
+    const moved=cfg.bridges.map((b,i)=>[b,i]).filter(([b])=>!(b.kiosks||[]).some(k=>same(k,d))&&(b.kiosks||[]).some(k=>renamed(k,d)));
+    const free=cfg.bridges.map((b,i)=>[b,i]).filter(([b])=>!(b.kiosks||[]).some(k=>same(k,d)||renamed(k,d)));
     return `<div class="found">
       <div><div class="name">${esc(d.name)}</div><div class="muted">${esc(d.version||'')}</div></div>
       <div class="addr">${esc(d.address)}:${d.port} ${d.tls?'<span class="pill">TLS</span>':''}</div>
       <div class="chips">
-        ${mine.map(([b,i])=>`<span class="chip">${esc(b.name||b.user||'Bridge')}<button title="Remove from this bridge" onclick="unassign(${di},${i})">✕</button></span>`).join('')||'<span class="muted">not assigned</span>'}
+        ${mine.map(([b,i])=>`<span class="chip">${esc(b.name||b.user||'Bridge')}<button title="Remove from this bridge" onclick="unassign(${di},${i})">✕</button></span>`).join('')}
+        ${moved.map(([b,i])=>`<span class="chip new" title="In this bridge under its old ID (app reinstalled?): take over to update the entry">${esc(b.name||b.user||'Bridge')} · new ID<button onclick="assign(${di},${i})">take over</button></span>`).join('')}
+        ${mine.length||moved.length?'':'<span class="muted">not assigned</span>'}
         <select onchange="assign(${di},this.value);this.value=''">
           <option value="">+ Add to bridge…</option>
           ${free.map(([b,i])=>`<option value="${i}">${esc(b.name||b.user||'Bridge '+(i+1))}</option>`).join('')}
