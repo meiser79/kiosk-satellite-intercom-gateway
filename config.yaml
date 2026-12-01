@@ -15,5 +15,5 @@ ingress_port: 8099
 panel_icon: mdi:phone-in-talk
 panel_title: Intercom Gateway
 map:
-  - type: addon_config   # mounted at /config, holds config.json
+  - type: app_config     # mounted at /config, holds config.json
     read_only: false
