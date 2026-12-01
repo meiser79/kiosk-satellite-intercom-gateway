@@ -82,6 +82,10 @@ function dirty(){unsaved=true;msg('Unsaved changes – press Save.','warn')}
 // or, entered by hand, sits at the same address and port.
 function same(k,d){return k.id?k.id===d.id:(k.host===d.address&&(k.port||2324)===d.port)}
 function foundFor(k){return found.find(d=>same(k,d))}
+// A kiosk added from the list whose id is no longer heard, while another id
+// answers at its address: the app was reinstalled or restored from a backup
+// and made itself a new id. Adding the new one takes this entry over.
+function renamed(k,d){return !!k.id&&k.id!==d.id&&!found.some(x=>x.id===k.id)&&k.host===d.address&&(k.port||2324)===d.port}
 // The order the gateway keeps them in: case and umlauts aside.
 const byName=(a,b)=>String(a.name||a.host||'').localeCompare(String(b.name||b.host||''),'de',{sensitivity:'base'});
 function bridgesOf(d){return cfg.bridges.map((b,i)=>[b,i]).filter(([b])=>(b.kiosks||[]).some(k=>same(k,d)))}
@@ -108,7 +112,7 @@ async function loadFound(){
 function render(){renderFound();renderBridges()}
 
 function renderFound(){
-  $('mdnsState').textContent=!mdns.enabled?'mDNS unavailable':mdns.listening?'':'asking every 30 s (port 5353 busy)';
+  $('mdnsState').textContent=!mdns.enabled?'mDNS unavailable':mdns.listening?'':'port 5353 unavailable: kiosks cannot be found, add them by address';
   if(!found.length){
     $('found').innerHTML=`<div class="muted">${mdns.enabled
       ?'No kiosks found yet. A kiosk announces itself when its remote admin and <b>Find other kiosks</b> are on, and only within the same network (mDNS does not cross VLANs). Kiosks elsewhere can still be added by hand to a bridge.'
@@ -135,7 +139,9 @@ function renderFound(){
 
 function kioskRow(k,i,j){
   const d=foundFor(k);
-  const st=k.id?(d?'<span class="pill ok">found</span>':'<span class="pill warn" title="Not heard over mDNS lately: calls go to the last known address">not seen</span>')
+  const st=k.id?(d?'<span class="pill ok">found</span>'
+                  :found.some(x=>renamed(k,x))?'<span class="pill warn" title="Another kiosk ID answers at this address (app reinstalled?): add it from the list above to replace this entry">new ID</span>'
+                  :'<span class="pill warn" title="Not heard over mDNS lately: calls go to the last known address">not seen</span>')
               :(d?'<span class="pill ok">found</span>':'<span class="pill">manual</span>');
   const where=k.id
     ?`<div class="where" title="Found over mDNS: follows the kiosk to a new address"><input readonly tabindex="-1" value="${esc(d?d.address:k.host)}">
@@ -177,8 +183,9 @@ function assign(di,v){
   if(v==='')return;
   const d=found[di], i=v==='new'?newBridge():+v, b=cfg.bridges[i];
   b.kiosks=b.kiosks||[];
-  // The same kiosk entered by hand becomes the found one, so it follows the kiosk from now on.
-  const k=b.kiosks.find(k=>!k.id&&same(k,d));
+  // The same kiosk entered by hand becomes the found one, so it follows the kiosk from now on;
+  // so does an entry whose kiosk now answers at that address under a new id.
+  const k=b.kiosks.find(k=>k.id?renamed(k,d):same(k,d));
   if(k){k.id=d.id;k.name=k.name||d.name}
   else b.kiosks.push({id:d.id,name:d.name,host:d.address,port:d.port});
   b.kiosks.sort(byName);

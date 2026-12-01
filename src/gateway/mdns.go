@@ -18,10 +18,12 @@ import (
 // A kiosk with its remote admin and "Find other kiosks" on announces
 // ks-<id>._kiosk-satellite._tcp.local every 30 s: PTR, SRV, TXT (id, name,
 // version, port = the admin port, tls=1) and an A record with its own
-// address, and a goodbye (TTL 0) when it stops. The gateway listens on 5353
-// for those and also asks from a port of its own: a kiosk answers such a
-// legacy query straight to the sender, which still works when another
-// responder on the host (Avahi) keeps 5353 to itself.
+// address, and a goodbye (TTL 0) when it stops. Intercom Satellite on a phone
+// registers through Android's NsdManager, which announces only when the app
+// starts and otherwise just answers queries. The gateway listens on 5353 and
+// asks every 30 s, from a port of its own. Both apps answer a query for the
+// service by multicast to 5353, not to the asking port, so the answers too
+// only reach the gateway when it listens on 5353.
 
 const (
 	mdnsService     = "_kiosk-satellite._tcp.local"
@@ -76,7 +78,7 @@ func (d *Discovery) Start() error {
 		d.wg.Add(1)
 		go d.readLoop(g)
 	} else {
-		log.Printf("mdns: not listening on 5353 (%v), finding kiosks by query only", err)
+		log.Printf("mdns: not listening on 5353 (%v), kiosks cannot be found; add them by address", err)
 	}
 	return nil
 }
@@ -95,8 +97,8 @@ func (d *Discovery) Close() {
 	d.wg.Wait()
 }
 
-// Listening is whether announcements on 5353 reach the gateway; without
-// that it only hears the answers to its queries.
+// Listening is whether the gateway gets packets on 5353. Without that it
+// finds no kiosks: announcements and answers to its queries both go there.
 func (d *Discovery) Listening() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
