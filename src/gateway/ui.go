@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 //go:embed web/index.html
@@ -83,6 +84,18 @@ func NewUI(store *Store, mgr *Manager, logs *LogBuffer, allow, user, pass string
 		default:
 			http.Error(w, "method", 405)
 		}
+	})
+	mux.HandleFunc("/api/config/export", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method", 405)
+			return
+		}
+		secrets := r.URL.Query().Get("secrets") == "1"
+		name := "ks-intercom-gateway-config-" + time.Now().Format("2006-01-02") + ".json"
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(store.Export(secrets))
 	})
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, mgr.Status()) })
 	mux.HandleFunc("/api/kiosks", func(w http.ResponseWriter, r *http.Request) {

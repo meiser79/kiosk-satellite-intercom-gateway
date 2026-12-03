@@ -204,6 +204,27 @@ func (c Config) Public() Config {
 	return out
 }
 
+// Export is the stored configuration as a config.json file. Without secrets
+// the intercom key and the SIP passwords are left out, so the file can be
+// passed around; with them it is a full backup.
+func (s *Store) Export(secrets bool) []byte {
+	s.mu.RLock()
+	c := clone(s.cfg)
+	s.mu.RUnlock()
+	c.IntercomKeySet = false
+	for i := range c.Bridges {
+		c.Bridges[i].PasswordSet = false
+	}
+	if !secrets {
+		c.IntercomKey = ""
+		for i := range c.Bridges {
+			c.Bridges[i].Password = ""
+		}
+	}
+	b, _ := json.MarshalIndent(c, "", "  ")
+	return append(b, '\n')
+}
+
 // Update takes the UI's config. Empty secrets keep the stored ones.
 func (s *Store) Update(in Config) (Config, error) {
 	s.mu.Lock()

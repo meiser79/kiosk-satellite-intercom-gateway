@@ -67,6 +67,18 @@ input[readonly]{background:#8881;cursor:default;opacity:.85}
 <div id="bridges"></div>
 <p><button onclick="addBridge()">+ Bridge</button> <button class="primary" onclick="save()">Save</button></p>
 
+<h2>Export / import</h2>
+<fieldset>
+ <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px">
+  <button onclick="exportCfg()">Export configuration</button>
+  <label style="display:flex;align-items:center;gap:6px;margin:0;white-space:normal;opacity:1;font-size:14px"><input id="expSecrets" type="checkbox" style="width:auto"> Include intercom key and SIP passwords</label>
+ </div>
+ <p class="muted">Downloads the saved configuration as config.json. Without the secrets it is safe to share; with them it is a full backup, keep it private.</p>
+ <button onclick="$('impFile').click()">Import configuration</button>
+ <input id="impFile" type="file" accept=".json,application/json" style="display:none" onchange="importCfg(this)">
+ <p class="muted">An import fills in the form from an exported file; nothing changes until you press Save. Secrets missing from the file keep the stored ones (a bridge's password stays with that bridge).</p>
+</fieldset>
+
 <h2>Status</h2>
 <div id="status"></div>
 <h2>Log</h2>
@@ -93,16 +105,20 @@ function bridgesOf(d){return cfg.bridges.map((b,i)=>[b,i]).filter(([b])=>(b.kios
 
 async function load(){
   cfg=await (await fetch('api/config')).json();
+  fillForm();
+  unsaved=false;
+  await loadFound();
+  render();
+}
+// The fields outside the bridges, from cfg.
+function fillForm(){
   $('keyState').textContent=cfg.intercom_key_set?'set':'not set';
   $('keyState').className='pill '+(cfg.intercom_key_set?'ok':'err');
-  $('key').value='';
+  $('key').value=cfg.intercom_key||'';
   const s=cfg.sip||{};
   $('sipServer').value=s.server||'';$('sipLocalIP').value=s.local_ip||'';$('sipPort').value=s.local_port||5070;
   $('rtpMin').value=s.rtp_min||10000;$('rtpMax').value=s.rtp_max||10100;$('ringTimeout').value=s.ring_timeout||40;
   cfg.bridges=cfg.bridges||[];
-  unsaved=false;
-  await loadFound();
-  render();
 }
 async function loadFound(){
   try{
@@ -229,6 +245,32 @@ async function save(){
   const j=await r.json();
   if(!r.ok){msg(j.error,'err');return}
   await load();msg('Saved.','ok');
+}
+function exportCfg(){
+  if(unsaved&&!confirm('There are unsaved changes. The export holds the saved configuration only. Export anyway?'))return;
+  const a=document.createElement('a');
+  a.href='api/config/export'+($('expSecrets').checked?'?secrets=1':'');
+  a.download='';
+  document.body.appendChild(a);a.click();a.remove();
+}
+async function importCfg(inp){
+  const f=inp.files[0];inp.value='';
+  if(!f)return;
+  let imp;
+  try{imp=JSON.parse(await f.text())}catch(e){msg(f.name+': not a JSON file','err');return}
+  if(!imp||typeof imp!=='object'||Array.isArray(imp)||!Array.isArray(imp.bridges||[])||typeof (imp.sip||{})!=='object'){msg(f.name+': not a gateway configuration','err');return}
+  if(unsaved&&!confirm('Replace your unsaved changes with '+f.name+'?'))return;
+  const cur=cfg;
+  imp.bridges=(imp.bridges||[]).filter(b=>b&&typeof b==='object');
+  for(const b of imp.bridges){
+    b.kiosks=Array.isArray(b.kiosks)?b.kiosks:[];
+    // Without a password in the file the saved one stays, if the bridge is the same.
+    b.password_set=!b.password&&cur.bridges.some(x=>b.id&&x.id===b.id&&x.password_set);
+  }
+  imp.intercom_key_set=cur.intercom_key_set;
+  cfg=imp;fillForm();render();
+  unsaved=true;
+  msg('Imported '+f.name+': check it and press Save.','warn');
 }
 async function poll(){
   try{
