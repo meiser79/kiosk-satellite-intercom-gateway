@@ -39,7 +39,7 @@ func TestUIIngressOnly(t *testing.T) {
 }
 
 // Behind ingress, the settings are only for Home Assistant administrators,
-// told by the groups ingress sends.
+// told by the groups ingress sends; the relay's routes are for every user.
 func TestUIAdminsOnly(t *testing.T) {
 	store, err := gateway.OpenStore(t.TempDir())
 	if err != nil {
@@ -56,6 +56,10 @@ func TestUIAdminsOnly(t *testing.T) {
 		{"/api/logs", "system-users", 403},
 		{"/", "system-admin", 200},
 		{"/api/logs", "system-users,system-admin", 200},
+		// The tunnel answers a plain GET with 400, past the admin check.
+		{"/relay/tunnel", "", 400},
+		{"/relay/tunnel", "system-users", 400},
+		{"//relay/tunnel", "system-users", 400}, // an ingress path with a trailing slash
 		{"//api/logs", "system-users", 403},
 	} {
 		req, _ := http.NewRequest(http.MethodGet, srv.URL+tc.path, nil)

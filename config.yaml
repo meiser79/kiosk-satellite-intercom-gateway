@@ -1,7 +1,7 @@
 name: Kiosk Satellite Intercom Gateway
 version: "0.1.5"
 slug: ks_intercom_gateway
-description: Rings Kiosk Satellite intercoms when an Asterisk/SIP account is called
+description: Rings Kiosk Satellite intercoms when an Asterisk/SIP account is called.
 url: https://github.com/meiser79/kiosk-satellite-intercom-gateway
 arch:
   - aarch64
@@ -14,6 +14,7 @@ ingress: true
 ingress_port: 8099
 panel_icon: mdi:phone-in-talk
 panel_title: Intercom Gateway
+panel_admin: false       # the relay is for every HA user; the settings check for admins themselves
 map:
   - type: app_config     # mounted at /config, holds config.json
     read_only: false

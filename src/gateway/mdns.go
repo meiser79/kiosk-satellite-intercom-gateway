@@ -27,6 +27,7 @@ import (
 
 const (
 	mdnsService     = "_kiosk-satellite._tcp.local"
+	gatewayService  = "_ks-intercom-gw._tcp.local" // the gateway itself, for the app's relay
 	mdnsQueryEvery  = 30 * time.Second
 	mdnsForgetAfter = 100 * time.Second // three announcements missed
 )
@@ -42,7 +43,8 @@ type DiscoveredKiosk struct {
 	Port    int       `json:"port"` // remote admin port
 	TLS     bool      `json:"tls"`
 	Seen    time.Time `json:"-"`
-	SeenAgo int       `json:"seen_ago"` // seconds
+	SeenAgo int       `json:"seen_ago"`        // seconds
+	Relay   bool      `json:"relay,omitempty"` // an intercom in the relay's tunnel, at the gateway's port
 }
 
 // Discovery keeps the kiosks heard on the network. The zero value is not
@@ -55,6 +57,49 @@ type Discovery struct {
 	listening bool
 	quit      chan struct{}
 	wg        sync.WaitGroup
+
+	onQuery func()                   // someone asked for the service
+	skip    func(string) bool        // ids the gateway announces itself
+	relayed func() []DiscoveredKiosk // the intercoms in the relay's tunnel
+}
+
+// SetRelayHooks lets the relay answer queries for the intercoms it stands in
+// for. Its own announcements of them are not taken from the network; the
+// relay lists them itself, at the gateway's address and the intercom's port.
+func (d *Discovery) SetRelayHooks(onQuery func(), skip func(id string) bool, relayed func() []DiscoveredKiosk) {
+	d.mu.Lock()
+	d.onQuery, d.skip, d.relayed = onQuery, skip, relayed
+	d.mu.Unlock()
+}
+
+// relayedIntercoms are the intercoms in the relay's tunnel, by id.
+func (d *Discovery) relayedIntercoms() map[string]DiscoveredKiosk {
+	d.mu.Lock()
+	f := d.relayed
+	d.mu.Unlock()
+	out := map[string]DiscoveredKiosk{}
+	if f != nil {
+		for _, p := range f() {
+			out[p.ID] = p
+		}
+	}
+	return out
+}
+
+// Send multicasts an mDNS packet, from port 5353 when the gateway has it.
+func (d *Discovery) Send(p []byte) {
+	d.mu.Lock()
+	c := d.group
+	d.mu.Unlock()
+	if c == nil {
+		c = d.query
+	}
+	if c == nil {
+		return
+	}
+	if _, err := c.WriteToUDP(p, mdnsGroup); err != nil {
+		log.Printf("mdns: announce: %v", err)
+	}
 }
 
 func NewDiscovery() *Discovery {
@@ -143,16 +188,23 @@ func (d *Discovery) readLoop(c *net.UDPConn) {
 
 // List returns the kiosks heard lately, by name.
 func (d *Discovery) List() []DiscoveredKiosk {
+	relayed := d.relayedIntercoms()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := time.Now()
-	out := make([]DiscoveredKiosk, 0, len(d.peers))
+	out := make([]DiscoveredKiosk, 0, len(d.peers)+len(relayed))
 	for id, p := range d.peers {
 		if now.Sub(p.Seen) > mdnsForgetAfter {
 			delete(d.peers, id)
 			continue
 		}
+		if _, ok := relayed[id]; ok {
+			continue // in the tunnel now, wherever it was heard before
+		}
 		p.SeenAgo = int(now.Sub(p.Seen).Seconds())
+		out = append(out, p)
+	}
+	for _, p := range relayed {
 		out = append(out, p)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -166,6 +218,9 @@ func (d *Discovery) List() []DiscoveredKiosk {
 
 // Lookup returns the kiosk with this id while it is heard.
 func (d *Discovery) Lookup(id string) (DiscoveredKiosk, bool) {
+	if p, ok := d.relayedIntercoms()[id]; ok {
+		return p, true
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	p, ok := d.peers[id]
@@ -177,9 +232,23 @@ func (d *Discovery) Lookup(id string) (DiscoveredKiosk, bool) {
 
 // HandlePacket takes one mDNS packet. Tests call it directly.
 func (d *Discovery) HandlePacket(p []byte, src *net.UDPAddr) {
-	// Responses only, and only those that mention the service: a busy
-	// network sends hundreds a second that are none of our business.
-	if len(p) < 12 || p[2]&0x80 == 0 || !bytes.Contains(p, []byte("_kiosk-satellite")) {
+	// Only packets that mention the services: a busy network sends hundreds
+	// a second that are none of our business. A query goes to the relay,
+	// which answers for its intercoms and for the gateway itself.
+	if len(p) < 12 {
+		return
+	}
+	kiosks := bytes.Contains(p, []byte("_kiosk-satellite"))
+	if p[2]&0x80 == 0 && (kiosks || bytes.Contains(p, []byte("_ks-intercom-gw"))) {
+		d.mu.Lock()
+		f := d.onQuery
+		d.mu.Unlock()
+		if f != nil {
+			f()
+		}
+		return
+	}
+	if !kiosks || p[2]&0x80 == 0 {
 		return
 	}
 	be16 := func(o int) int { return int(binary.BigEndian.Uint16(p[o:])) }
@@ -263,6 +332,9 @@ func (d *Discovery) HandlePacket(p []byte, src *net.UDPAddr) {
 		id := e["id"]
 		if id == "" {
 			id = strings.TrimPrefix(strings.TrimSuffix(inst, suffix), "ks-")
+		}
+		if d.skip != nil && d.skip(id) {
+			continue
 		}
 		if ttls[inst] == 0 {
 			delete(d.peers, id)

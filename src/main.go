@@ -62,6 +62,12 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 	mgr := gateway.NewManager(store, sigPort, sigTLSPort)
+	if slug := gateway.AppSlug(); slug != "" {
+		mgr.Relay().SetSlug(slug)
+		log.Printf("relay: app slug %s", slug)
+	} else {
+		log.Printf("relay: app slug unknown, Intercom Satellite must be given it by hand")
+	}
 	disc := gateway.NewDiscovery()
 	if err := disc.Start(); err != nil {
 		log.Printf("mdns: %v", err)

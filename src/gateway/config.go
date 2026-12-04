@@ -49,18 +49,26 @@ type SIPConfig struct {
 	RingTimeout int    `json:"ring_timeout"` // seconds
 }
 
+// RelayConfig is the TCP port range the relay takes the intercoms' ports P from.
+type RelayConfig struct {
+	PortMin int `json:"port_min"`
+	PortMax int `json:"port_max"`
+}
+
 type Config struct {
-	GatewayID      string    `json:"gateway_id"`
-	IntercomKey    string    `json:"intercom_key,omitempty"`
-	IntercomKeySet bool      `json:"intercom_key_set,omitempty"`
-	SIP            SIPConfig `json:"sip"`
-	Bridges        []Bridge  `json:"bridges"`
+	GatewayID      string      `json:"gateway_id"`
+	IntercomKey    string      `json:"intercom_key,omitempty"`
+	IntercomKeySet bool        `json:"intercom_key_set,omitempty"`
+	SIP            SIPConfig   `json:"sip"`
+	Relay          RelayConfig `json:"relay"`
+	Bridges        []Bridge    `json:"bridges"`
 }
 
 func defaultConfig() Config {
 	return Config{
 		GatewayID: randHex(6),
 		SIP:       SIPConfig{LocalPort: 5070, RTPMin: 10000, RTPMax: 10100, RingTimeout: 40},
+		Relay:     RelayConfig{PortMin: RelayPortMin, PortMax: RelayPortMax},
 	}
 }
 
@@ -113,6 +121,9 @@ func (c *Config) normalize() {
 	if c.SIP.RingTimeout <= 0 {
 		c.SIP.RingTimeout = d.SIP.RingTimeout
 	}
+	if c.Relay.PortMin == 0 && c.Relay.PortMax == 0 {
+		c.Relay = d.Relay
+	}
 	c.IntercomKey = strings.TrimSpace(c.IntercomKey)
 	c.IntercomKeySet = false
 	sort.SliceStable(c.Bridges, func(i, j int) bool { return sortKey(c.Bridges[i].Name) < sortKey(c.Bridges[j].Name) })
@@ -150,6 +161,12 @@ func sortKey(s string) string { return sortFold.Replace(strings.ToLower(strings.
 func (c Config) validate() error {
 	if c.SIP.RTPMin >= c.SIP.RTPMax {
 		return errors.New("invalid RTP port range")
+	}
+	if r := c.Relay; r.PortMin < 1024 || r.PortMax > 65535 || r.PortMin > r.PortMax {
+		return errors.New("invalid relay port range: from 1024 to 65535, the first not above the last")
+	}
+	if c.Relay.PortMax-c.Relay.PortMin >= relayMaxPorts {
+		return fmt.Errorf("relay port range: at most %d ports", relayMaxPorts)
 	}
 	users := map[string]bool{}
 	for _, b := range c.Bridges {

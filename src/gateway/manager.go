@@ -33,14 +33,27 @@ type Manager struct {
 	runs map[*callRun]struct{}
 	reg  map[string]regStatus
 	disc *Discovery
+
+	relay *Relay
 }
 
 func NewManager(store *Store, sigPort, sigTLSPort int) *Manager {
-	return &Manager{
+	m := &Manager{
 		store: store, sigPort: sigPort, sigTLSPort: sigTLSPort,
 		legs: map[string]*leg{}, runs: map[*callRun]struct{}{}, reg: map[string]regStatus{},
 	}
+	m.relay = NewRelay(store, m.Discovery)
+	m.relay.selfPorts = map[int]bool{}
+	for _, p := range []int{sigPort, sigTLSPort} {
+		if p > 0 {
+			m.relay.selfPorts[p] = true
+		}
+	}
+	return m
 }
+
+// Relay is where intercoms away from home connect to the kiosks.
+func (m *Manager) Relay() *Relay { return m.relay }
 
 // SetDiscovery hands over the mDNS browser. Without one kiosks are called at
 // their configured address.
@@ -48,6 +61,8 @@ func (m *Manager) SetDiscovery(d *Discovery) {
 	m.mu.Lock()
 	m.disc = d
 	m.mu.Unlock()
+	d.SetRelayHooks(m.relay.OnQuery, m.relay.Announces, m.relay.Relayed)
+	go m.relay.AnnounceLoop()
 }
 
 // Discovery returns the mDNS browser, nil when there is none.
@@ -69,6 +84,7 @@ func (m *Manager) kioskAddr(k Kiosk) (string, int) {
 }
 
 func (m *Manager) Reload(cfg Config) error {
+	m.relay.Reload()
 	m.mu.Lock()
 	old := m.ua
 	m.ua = nil
@@ -102,6 +118,7 @@ func (m *Manager) Reload(cfg Config) error {
 }
 
 func (m *Manager) Close() {
+	m.relay.Goodbye()
 	m.mu.Lock()
 	ua := m.ua
 	m.ua = nil

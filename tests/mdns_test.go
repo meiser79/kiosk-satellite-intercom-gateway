@@ -145,3 +145,63 @@ func TestDiscoveryListsByName(t *testing.T) {
 		t.Fatalf("order %v", got)
 	}
 }
+
+// The relay announces an intercom the way a kiosk announces itself, so the
+// gateway's own reader, which follows Kiosk Satellite's, takes it for a
+// peer at the gateway's address and the intercom's port; the goodbye drops it.
+func TestIntercomAnnouncement(t *testing.T) {
+	d := gateway.NewDiscovery()
+	ip := net.ParseIP("192.168.1.10")
+	d.HandlePacket(gateway.IntercomAnnouncement("intercom-1", "Pixel", "1.1.0", 2331, true, ip, 4500), from("192.168.1.10"))
+	l := d.List()
+	if len(l) != 1 || l[0].ID != "intercom-1" || l[0].Name != "Pixel" || l[0].Address != "192.168.1.10" || l[0].Port != 2331 || !l[0].TLS {
+		t.Fatalf("peers: %+v", l)
+	}
+	d.HandlePacket(gateway.IntercomAnnouncement("intercom-1", "Pixel", "1.1.0", 2331, true, ip, 0), from("192.168.1.10"))
+	if l := d.List(); len(l) != 0 {
+		t.Fatalf("after the goodbye: %+v", l)
+	}
+}
+
+// The intercoms the relay announces are not kiosks, and a query for the
+// service reaches the relay so it can answer for them.
+func TestDiscoveryRelayHooks(t *testing.T) {
+	d := gateway.NewDiscovery()
+	asked := 0
+	d.SetRelayHooks(func() { asked++ }, func(id string) bool { return id == "intercom-1" }, nil)
+	d.HandlePacket(gateway.IntercomAnnouncement("intercom-1", "Pixel", "1.1.0", 2331, false, net.ParseIP("192.168.1.10"), 4500), from("192.168.1.10"))
+	d.HandlePacket(announcement("a1b2", "Küche", "192.168.1.50", 2324, 120), from("192.168.1.50"))
+	if l := d.List(); len(l) != 1 || l[0].ID != "a1b2" {
+		t.Fatalf("kiosks: %+v", l)
+	}
+	query := dnsName([]byte{0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}, kioskService)
+	query = append(query, 0, 12, 0, 1)
+	d.HandlePacket(query, from("192.168.1.50"))
+	if asked != 1 {
+		t.Fatalf("relay asked %d times, want 1", asked)
+	}
+}
+
+// The gateway announces itself with the HA app's slug, and a query for its
+// service reaches the relay so it answers at once.
+func TestGatewayAnnouncement(t *testing.T) {
+	b := gateway.GatewayAnnouncement("g1", "fbee05c1_ks_intercom_gateway", "0.1.6", net.ParseIP("192.168.1.10"), 120)
+	for _, want := range []string{"_ks-intercom-gw", "slug=fbee05c1_ks_intercom_gateway", "id=g1"} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("announcement lacks %q", want)
+		}
+	}
+	d := gateway.NewDiscovery()
+	asked := 0
+	d.SetRelayHooks(func() { asked++ }, func(string) bool { return false }, nil)
+	query := dnsName([]byte{0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}, "_ks-intercom-gw._tcp.local")
+	d.HandlePacket(append(query, 0, 12, 0, 1), from("192.168.1.20"))
+	if asked != 1 {
+		t.Fatalf("relay asked %d times, want 1", asked)
+	}
+	// Its own announcement is no kiosk.
+	d.HandlePacket(b, from("192.168.1.10"))
+	if l := d.List(); len(l) != 0 {
+		t.Fatalf("kiosks: %+v", l)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -56,7 +57,7 @@ func IngressOnly(h http.Handler) http.Handler {
 }
 
 // NewUI is the configuration page and its JSON API, behind Home Assistant
-// ingress, for HA administrators only.
+// ingress: everything but the relay's routes is for HA administrators.
 func NewUI(store *Store, mgr *Manager, logs *LogBuffer) http.Handler {
 	mux := http.NewServeMux()
 	writeJSON := func(w http.ResponseWriter, code int, v any) {
@@ -147,8 +148,16 @@ func NewUI(store *Store, mgr *Manager, logs *LogBuffer) http.Handler {
 		st, detail := mgr.TestKiosk(in.Host, in.Port)
 		writeJSON(w, 200, map[string]string{"status": st, "detail": detail})
 	})
+	mux.HandleFunc("/relay/tunnel", func(w http.ResponseWriter, r *http.Request) { mgr.Relay().ServeHTTP(w, r) })
+	mux.HandleFunc("/api/relay", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, mgr.Relay().Intercoms()) })
+	mux.HandleFunc("/api/relay/info", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]string{"slug": mgr.Relay().Slug()})
+	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !haAdmin(r) {
+		// An ingress path with a trailing slash makes //relay/…; clean it here
+		// rather than let the mux redirect, which would leave ingress.
+		r.URL.Path = path.Clean("/" + r.URL.Path)
+		if !strings.HasPrefix(r.URL.Path, "/relay/") && !haAdmin(r) {
 			http.Error(w, "Only Home Assistant administrators can open the gateway's settings", http.StatusForbidden)
 			return
 		}

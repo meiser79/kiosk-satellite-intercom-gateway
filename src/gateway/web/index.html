@@ -60,6 +60,19 @@ input[readonly]{background:#8881;cursor:default;opacity:.85}
  <div><label>Ring timeout (s)</label><input id="ringTimeout" type="number" oninput="dirty()"></div>
 </div></fieldset>
 
+<h2>Relay (intercoms outside the network)</h2>
+<fieldset><div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px">
+ <span>App slug: <code id="relaySlug">…</code></span>
+ <button class="small" onclick="copySlug(this)">Copy</button>
+</div>
+<p class="muted">Intercom Satellite finds the gateway by this slug. On the home network it picks it up by itself; elsewhere paste it into its remote access settings.</p>
+<div class="row sip">
+ <div><label>Relay ports from (TCP)</label><input id="relayMin" type="number" oninput="dirty()"></div>
+ <div><label>Relay ports to (TCP)</label><input id="relayMax" type="number" oninput="dirty()"></div>
+</div>
+<p class="muted">Each intercom connected through the relay gets one port from this range; the kiosks call the intercom there. Connected intercoms with a port outside a new range reconnect.</p>
+</fieldset>
+
 <h2><span class="grow">Kiosks on the network</span><span id="mdnsState" class="muted"></span><button class="small" onclick="scan(this)">Search again</button></h2>
 <fieldset id="found"></fieldset>
 
@@ -103,7 +116,18 @@ function renamed(k,d){return !!k.id&&k.id!==d.id&&!found.some(x=>x.id===k.id)&&k
 const byName=(a,b)=>String(a.name||a.host||'').localeCompare(String(b.name||b.host||''),'de',{sensitivity:'base'});
 function bridgesOf(d){return cfg.bridges.map((b,i)=>[b,i]).filter(([b])=>(b.kiosks||[]).some(k=>same(k,d)))}
 
+async function loadSlug(){
+  try{const r=await (await fetch('api/relay/info')).json();$('relaySlug').textContent=r.slug||'unknown'}
+  catch(e){$('relaySlug').textContent='unknown'}
+}
+async function copySlug(btn){
+  const t=$('relaySlug').textContent;
+  try{await navigator.clipboard.writeText(t);btn.textContent='Copied'}
+  catch(e){const r=document.createRange();r.selectNodeContents($('relaySlug'));const s=getSelection();s.removeAllRanges();s.addRange(r);btn.textContent='Selected'}
+  setTimeout(()=>btn.textContent='Copy',1500);
+}
 async function load(){
+  loadSlug();
   cfg=await (await fetch('api/config')).json();
   fillForm();
   unsaved=false;
@@ -118,6 +142,8 @@ function fillForm(){
   const s=cfg.sip||{};
   $('sipServer').value=s.server||'';$('sipLocalIP').value=s.local_ip||'';$('sipPort').value=s.local_port||5070;
   $('rtpMin').value=s.rtp_min||10000;$('rtpMax').value=s.rtp_max||10100;$('ringTimeout').value=s.ring_timeout||40;
+  const rl=cfg.relay||{};
+  $('relayMin').value=rl.port_min||2330;$('relayMax').value=rl.port_max||2349;
   cfg.bridges=cfg.bridges||[];
 }
 async function loadFound(){
@@ -143,7 +169,7 @@ function renderFound(){
     const free=cfg.bridges.map((b,i)=>[b,i]).filter(([b])=>!(b.kiosks||[]).some(k=>same(k,d)||renamed(k,d)));
     return `<div class="found">
       <div><div class="name">${esc(d.name)}</div><div class="muted">${esc(d.version||'')}</div></div>
-      <div class="addr">${esc(d.address)}:${d.port} ${d.tls?'<span class="pill">TLS</span>':''}</div>
+      <div class="addr">${esc(d.address)}:${d.port} ${d.tls?'<span class="pill">TLS</span>':''}${d.relay?' <span class="pill" title="Away from home: reached through the relay at the gateway\'s port">via relay</span>':''}</div>
       <div class="chips">
         ${mine.map(([b,i])=>`<span class="chip">${esc(b.name||b.user||'Bridge')}<button title="Remove from this bridge" onclick="unassign(${di},${i})">✕</button></span>`).join('')}
         ${moved.map(([b,i])=>`<span class="chip new" title="In this bridge under its old ID (app reinstalled?): take over to update the entry">${esc(b.name||b.user||'Bridge')} · new ID<button onclick="assign(${di},${i})">take over</button></span>`).join('')}
@@ -239,8 +265,10 @@ async function save(){
   cfg.intercom_key=$('key').value.trim();
   cfg.sip={server:$('sipServer').value.trim(),local_ip:$('sipLocalIP').value.trim(),local_port:+$('sipPort').value,
     rtp_min:+$('rtpMin').value,rtp_max:+$('rtpMax').value,ring_timeout:+$('ringTimeout').value};
-  // Found kiosks keep their current address as the last known one.
-  for(const b of cfg.bridges)for(const k of b.kiosks||[]){const d=k.id&&foundFor(k);if(d){k.host=d.address;k.port=d.port}}
+  cfg.relay={port_min:+$('relayMin').value,port_max:+$('relayMax').value};
+  // Found kiosks keep their current address as the last known one. Not an intercom in the relay's
+  // tunnel: it is listed at the gateway's own address, which is no address of the intercom.
+  for(const b of cfg.bridges)for(const k of b.kiosks||[]){const d=k.id&&foundFor(k);if(d&&!d.relay){k.host=d.address;k.port=d.port}}
   const r=await fetch('api/config',{method:'PUT',body:JSON.stringify(cfg)});
   const j=await r.json();
   if(!r.ok){msg(j.error,'err');return}

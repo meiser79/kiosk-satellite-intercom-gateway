@@ -147,3 +147,34 @@ func TestImportRoundTrip(t *testing.T) {
 		t.Fatal("the restored gateway took over the other one's id")
 	}
 }
+
+// The relay's port range has a default and must be a sane TCP range.
+func TestRelayPortRange(t *testing.T) {
+	store, err := gateway.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := store.Get().Relay; r.PortMin != gateway.RelayPortMin || r.PortMax != gateway.RelayPortMax {
+		t.Fatalf("default range %+v", r)
+	}
+	for _, tc := range []struct {
+		min, max int
+		ok       bool
+	}{
+		{2400, 2409, true},
+		{2400, 2400, true},
+		{2410, 2400, false},
+		{80, 90, false},
+		{65000, 65536, false},
+		{3000, 5000, false},
+	} {
+		_, err := store.Update(gateway.Config{SIP: gateway.SIPConfig{RTPMin: 10000, RTPMax: 10100},
+			Relay: gateway.RelayConfig{PortMin: tc.min, PortMax: tc.max}})
+		if (err == nil) != tc.ok {
+			t.Errorf("%d-%d: %v", tc.min, tc.max, err)
+		}
+	}
+	if r := store.Get().Relay; r.PortMin != 2400 || r.PortMax != 2400 {
+		t.Fatalf("saved range %+v", r)
+	}
+}

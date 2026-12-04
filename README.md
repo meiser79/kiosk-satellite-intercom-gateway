@@ -60,7 +60,7 @@ password=SECRET
 type=aor
 max_contacts=1
 ```
-In FreePBX: create a PJSIP extension, codecs ulaw/alaw, *Direct Media* off.
+In another SIP PBX: create an extension, codecs ulaw/alaw, *Direct Media* off.
 
 ## Tests
 ```
