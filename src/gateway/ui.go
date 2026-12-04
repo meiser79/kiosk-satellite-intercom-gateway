@@ -38,15 +38,26 @@ func (b *LogBuffer) Text() string {
 	return strings.Join(b.lines, "\n")
 }
 
-// NewUI is the configuration page and its JSON API. allow is a comma list of
-// client IPs (empty: any); user/pass enable basic auth when pass is set.
-func NewUI(store *Store, mgr *Manager, logs *LogBuffer, allow, user, pass string) http.Handler {
-	allowed := map[string]bool{}
-	for _, a := range strings.Split(allow, ",") {
-		if a = strings.TrimSpace(a); a != "" {
-			allowed[a] = true
+// ingressPeers are the only clients the UI answers: Home Assistant's
+// ingress proxy, and the HA app itself.
+var ingressPeers = map[string]bool{"172.30.32.2": true, "127.0.0.1": true, "::1": true}
+
+// IngressOnly refuses every client but Home Assistant's ingress proxy. With
+// host networking the UI's port is open on the LAN; this keeps it closed.
+func IngressOnly(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if !ingressPeers[host] {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
 		}
-	}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// NewUI is the configuration page and its JSON API, behind Home Assistant
+// ingress, for HA administrators only.
+func NewUI(store *Store, mgr *Manager, logs *LogBuffer) http.Handler {
 	mux := http.NewServeMux()
 	writeJSON := func(w http.ResponseWriter, code int, v any) {
 		w.Header().Set("Content-Type", "application/json")
@@ -137,21 +148,22 @@ func NewUI(store *Store, mgr *Manager, logs *LogBuffer, allow, user, pass string
 		writeJSON(w, 200, map[string]string{"status": st, "detail": detail})
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(allowed) > 0 {
-			host, _, _ := net.SplitHostPort(r.RemoteAddr)
-			if !allowed[host] {
-				http.Error(w, "forbidden", http.StatusForbidden)
-				return
-			}
-		}
-		if pass != "" {
-			u, p, ok := r.BasicAuth()
-			if !ok || u != user || p != pass {
-				w.Header().Set("WWW-Authenticate", `Basic realm="ks-intercom-gateway"`)
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
+		if !haAdmin(r) {
+			http.Error(w, "Only Home Assistant administrators can open the gateway's settings", http.StatusForbidden)
+			return
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// haAdmin is whether Home Assistant ingress marked the user as an
+// administrator. Ingress sends the user's groups with every request; a
+// request without them is not taken for an admin.
+func haAdmin(r *http.Request) bool {
+	for _, g := range strings.Split(r.Header.Get("X-Remote-User-Groups"), ",") {
+		if strings.TrimSpace(g) == "system-admin" {
+			return true
+		}
+	}
+	return false
 }

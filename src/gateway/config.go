@@ -70,7 +70,7 @@ func randHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// Store keeps the configuration in <dir>/config.json (HA: addon_config).
+// Store keeps the configuration in <dir>/config.json (HA: app_config).
 type Store struct {
 	mu   sync.RWMutex
 	path string

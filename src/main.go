@@ -23,19 +23,14 @@ import (
 	"ks-intercom-gateway/src/gateway"
 )
 
-func env(k, def string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return def
-}
-
-func envInt(k string, def int) int {
-	if n, err := strconv.Atoi(os.Getenv(k)); err == nil && n > 0 {
-		return n
-	}
-	return def
-}
+// The HA app's fixed places: the configuration in app_config, the UI on
+// the ingress port, the kiosks' callbacks on 2325 and 2326.
+const (
+	configDir  = "/config"
+	uiAddr     = ":8099"
+	sigPort    = 2325
+	sigTLSPort = 2326
+)
 
 func selfSigned() (tls.Certificate, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -62,18 +57,7 @@ func main() {
 	log.SetOutput(io.MultiWriter(os.Stderr, logs))
 	log.SetFlags(log.Ltime)
 
-	_, errOpt := os.Stat("/data/options.json")
-	addon := errOpt == nil // running as a Home Assistant add-on
-
-	dir := env("CONFIG_DIR", "/config")
-	uiAddr := env("UI_ADDR", ":8099")
-	allow := env("UI_ALLOW", "")
-	if addon && allow == "" {
-		allow = "172.30.32.2,127.0.0.1" // the ingress gateway only
-	}
-	sigPort, sigTLSPort := envInt("SIGNAL_PORT", 2325), envInt("SIGNAL_TLS_PORT", 2326)
-
-	store, err := gateway.OpenStore(dir)
+	store, err := gateway.OpenStore(configDir)
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
@@ -104,10 +88,9 @@ func main() {
 		}()
 	}
 
-	ui := gateway.NewUI(store, mgr, logs, allow, os.Getenv("UI_USER"), os.Getenv("UI_PASS"))
-	srv := &http.Server{Addr: uiAddr, Handler: ui}
+	srv := &http.Server{Addr: uiAddr, Handler: gateway.IngressOnly(gateway.NewUI(store, mgr, logs))}
 	go func() {
-		log.Printf("ks-intercom-gateway %s, UI on %s, config in %s", gateway.Version, uiAddr, dir)
+		log.Printf("ks-intercom-gateway %s, UI on %s, config in %s", gateway.Version, uiAddr, configDir)
 		if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 			log.Fatal(err)
 		}

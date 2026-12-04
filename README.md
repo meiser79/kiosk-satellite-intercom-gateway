@@ -15,28 +15,27 @@ Asterisk ── SIP/RTP (G.711) ──▶ Gateway ── HTTP + WebSocket (PCM16
 - *Announce* mode: one-way audio to all kiosks of the bridge (the kiosk's "announcements" feature).
 - Kiosks are found over mDNS (`_kiosk-satellite._tcp`) and assigned to a bridge from the list; a kiosk added that way is called at the address it announces now, so a new DHCP lease does not break it. Kiosks in other networks can still be entered by hand.
 - Configuration page: intercom key (input only, never sent back), PBX, kiosks on the network, bridges, a "Test" button per kiosk, status and log.
-- Runs as a Docker container or a Home Assistant add-on (ingress, configuration in `addon_config`).
+- A Home Assistant app: the page opens through ingress, only HA administrators can change the settings, the configuration lives in `app_config`.
 
 ## Not included
 Kiosk → SIP (outgoing calls from a kiosk), SRTP/TLS on the SIP side, G.722/Opus, video, music on hold. SIP runs over UDP; codecs are PCMU/PCMA.
 
 ## Layout
 ```
-src/main.go          daemon entry point: environment, listeners, wiring
+src/main.go          daemon entry point: listeners, wiring
 src/gateway/         configuration store, SIP user agent, intercom client, call logic, mDNS discovery, web UI
 src/audio/           G.711 and 8 kHz <-> 16 kHz conversion
 tests/               black-box tests: fake PBX and fake kiosk, protocol vectors
-config.yaml          Home Assistant add-on manifest (the Dockerfile builds ./src)
-repository.yaml      Home Assistant repository descriptor (this repo is a single-add-on repository)
+DOCS.md              user guide, shown in Home Assistant
+config.yaml          Home Assistant app manifest (the Dockerfile builds ./src)
+repository.yaml      Home Assistant repository descriptor (this repo is a single-app repository)
 ```
 
 ## Installation
 
-**Home Assistant (repository):** add <https://github.com/meiser79/kiosk-satellite-intercom-gateway> under *Settings → Add-ons → Add-on store → Repositories*, then install *Kiosk Satellite Intercom Gateway*.
+**Home Assistant (repository):** add <https://github.com/meiser79/kiosk-satellite-intercom-gateway> under *Settings → Apps → App store → Repositories*, then install *Kiosk Satellite Intercom Gateway*.
 
-**Home Assistant (local):** create the folder `/addons/ks_intercom_gateway/` (Samba/SSH), copy the contents of this repository into it, refresh *Local add-ons* in the add-on store, install, start.
-
-**Docker:** `docker compose up -d --build`, UI at `http://<host>:8099` (set `UI_USER`/`UI_PASS`; the UI has no login of its own).
+**Home Assistant (local):** create the folder `/addons/ks_intercom_gateway/` (Samba/SSH), copy the contents of this repository into it, refresh *Local apps* in the app store, install, start.
 
 ## Asterisk (PJSIP)
 A normal extension, for example:

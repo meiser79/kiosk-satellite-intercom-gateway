@@ -72,10 +72,10 @@ func TestExport(t *testing.T) {
 			Kiosks: []gateway.Kiosk{{Name: "Flur", Host: "10.0.0.1"}}}}}); err != nil {
 		t.Fatal(err)
 	}
-	ui := gateway.NewUI(store, gateway.NewManager(store, 0, 0), &gateway.LogBuffer{}, "", "", "")
+	ui := gateway.NewUI(store, gateway.NewManager(store, 0, 0), &gateway.LogBuffer{})
 	get := func(url string) (string, *httptest.ResponseRecorder) {
 		w := httptest.NewRecorder()
-		ui.ServeHTTP(w, httptest.NewRequest(http.MethodGet, url, nil))
+		ui.ServeHTTP(w, asAdmin(httptest.NewRequest(http.MethodGet, url, nil)))
 		return w.Body.String(), w
 	}
 
@@ -111,9 +111,9 @@ func TestImportRoundTrip(t *testing.T) {
 	}
 	put := func(store *gateway.Store, body []byte) {
 		t.Helper()
-		ui := gateway.NewUI(store, gateway.NewManager(store, 0, 0), &gateway.LogBuffer{}, "", "", "")
+		ui := gateway.NewUI(store, gateway.NewManager(store, 0, 0), &gateway.LogBuffer{})
 		w := httptest.NewRecorder()
-		ui.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/config", strings.NewReader(string(body))))
+		ui.ServeHTTP(w, asAdmin(httptest.NewRequest(http.MethodPut, "/api/config", strings.NewReader(string(body)))))
 		// 502: saved, but the SIP accounts could not start here; the config is what counts.
 		if w.Code != 200 && w.Code != 502 {
 			t.Fatalf("import: %d %s", w.Code, w.Body)
