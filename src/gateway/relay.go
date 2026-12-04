@@ -40,7 +40,8 @@ import (
 // issued for the call id "relay"; tls is whether the intercom's server uses
 // TLS. The gateway answers {"type":"welcome","gateway","version","port",
 // "kiosks"}, port being P, 0 when none was free, and sends
-// {"type":"kiosks","kiosks"} when the list changes.
+// {"type":"kiosks","kiosks"} when the list changes. The intercom's keepalive,
+// {"type":"ping"}, is answered with {"type":"pong"}.
 
 const (
 	frameOpen   = 1
@@ -406,7 +407,13 @@ func (t *tunnel) run() {
 			return
 		}
 		if kind != websocket.BinaryMessage {
-			continue // the intercom sends no control messages yet
+			// The intercom's keepalive: it asks every few minutes, and a missing pong tells it
+			// that the tunnel is gone. Other control messages are ignored.
+			var m struct{ Type string }
+			if json.Unmarshal(msg, &m) == nil && m.Type == "ping" {
+				_ = t.sendJSON(map[string]string{"type": "pong"})
+			}
+			continue
 		}
 		if len(msg) < 5 {
 			t.setReason("the intercom sent a short frame")
