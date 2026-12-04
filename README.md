@@ -15,6 +15,7 @@ Asterisk ── SIP/RTP (G.711) ──▶ Gateway ── HTTP + WebSocket (PCM16
 - *Announce* mode: one-way audio to all kiosks of the bridge (the kiosk's "announcements" feature).
 - Kiosks are found over mDNS (`_kiosk-satellite._tcp`) and assigned to a bridge from the list; a kiosk added that way is called at the address it announces now, so a new DHCP lease does not break it. Kiosks in other networks can still be entered by hand.
 - Configuration page: intercom key (input only, never sent back), PBX, kiosks on the network, bridges, a "Test" button per kiosk, status and log.
+- **Relay for calls away from home:** the [Intercom Satellite](https://github.com/meiser79/intercom-satellite) app for Android and the [Intercom Satellite Desktop App](https://github.com/meiser79/intercom-satellite-desktop) for Linux connect through Home Assistant (ingress, long-lived token) and then call the kiosks, and are called by them and by the bridges, over mobile data or any other network. No open port and no VPN; the gateway stands in for the intercom on the LAN. Setup in [DOCS.md](DOCS.md), design in [docs/Relay.md](docs/Relay.md).
 - A Home Assistant app: the page opens through ingress, only HA administrators can change the settings, the configuration lives in `app_config`.
 
 ## Not included
@@ -25,7 +26,8 @@ Kiosk → SIP (outgoing calls from a kiosk), SRTP/TLS on the SIP side, G.722/Opu
 src/main.go          daemon entry point: listeners, wiring
 src/gateway/         configuration store, SIP user agent, intercom client, call logic, mDNS discovery, web UI
 src/audio/           G.711 and 8 kHz <-> 16 kHz conversion
-tests/               black-box tests: fake PBX and fake kiosk, protocol vectors
+tests/               black-box tests: fake PBX and fake kiosk, fake intercom for the relay, protocol vectors
+docs/Relay.md        how the relay for intercoms away from home works
 DOCS.md              user guide, shown in Home Assistant
 config.yaml          Home Assistant app manifest (the Dockerfile builds ./src)
 repository.yaml      Home Assistant repository descriptor (this repo is a single-app repository)
@@ -66,10 +68,12 @@ In another SIP PBX: create an extension, codecs ulaw/alaw, *Direct Media* off.
 ```
 go test -race ./tests/
 ```
-The tests start a simulated PBX (REGISTER with digest, INVITE, RTP, BYE) and simulated kiosks (answer, decline, do not disturb, wrong key) and check the full audio path in both directions. The fake PBX and fake kiosk bring their own SIP, digest and token code, so they do not share bugs with the gateway. `tests/token_test.go` pins the token format with a vector computed in Python.
+The tests start a simulated PBX (REGISTER with digest, INVITE, RTP, BYE) and simulated kiosks (answer, decline, do not disturb, wrong key) and check the full audio path in both directions. The fake PBX and fake kiosk bring their own SIP, digest and token code, so they do not share bugs with the gateway. `tests/token_test.go` pins the token format with a vector computed in Python. The relay tests connect a fake intercom to the tunnel and check streams both ways, the allowed targets, the port range and the intercoms' mDNS announcements.
 
 ## Protocol
 The gateway reimplements Kiosk Satellite's intercom protocol (it does not copy its code): HMAC-SHA256 token (`"intercom:"+KEY`, 60 s, single use), `GET /api/intercom/identity`, `POST /api/intercom/call`, signals `POST /api/intercom/call/<id>`, audio over WebSocket in 80 ms PCM16 frames. The key is a signing secret, not an encryption key; encryption is the kiosks' TLS setting (neither side checks certificates).
+
+The relay adds a WebSocket at `/relay/tunnel` behind ingress that carries the intercom's TCP connections as frames, and mDNS announcements of the gateway (`_ks-intercom-gw._tcp`, with its app slug) and of each intercom in the tunnel; see [docs/Relay.md](docs/Relay.md).
 
 ## License
 Copyright 2026 Peter Meiser
