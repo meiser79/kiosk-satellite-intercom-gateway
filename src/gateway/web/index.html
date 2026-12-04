@@ -4,7 +4,9 @@
 <style>
 :root{color-scheme:light dark;--b:#8884;--ok:#2e9e5b;--err:#d04545;--warn:#c98a1b;--acc:#2a6fdb}
 body{font:14px system-ui,sans-serif;margin:0;padding:16px;max-width:1000px;margin:auto}
-h1{font-size:20px}h2{font-size:15px;margin:24px 0 8px;display:flex;align-items:center;gap:8px}
+h1{font-size:20px;display:flex;align-items:center;gap:6px}
+button.back{border:0;background:transparent;font-size:22px;line-height:1;padding:4px 8px;margin-left:-8px;border-radius:50%}
+button.back:hover{background:#8882}h2{font-size:15px;margin:24px 0 8px;display:flex;align-items:center;gap:8px}
 h2 .grow{flex:1}
 fieldset{border:1px solid var(--b);border-radius:8px;margin:8px 0;padding:10px 12px}
 label{display:block;margin:6px 0;font-size:12px;opacity:.8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -41,10 +43,10 @@ pre{max-height:240px;overflow:auto;background:#8881;padding:8px;border-radius:6p
 input[readonly]{background:#8881;cursor:default;opacity:.85}
 @media(max-width:600px){.kiosk{grid-template-columns:1fr auto auto auto}.kiosk>input{grid-column:1/-1}}
 </style></head><body>
-<h1>Kiosk Satellite Intercom Gateway</h1>
+<h1><button class="back" onclick="goBack()" title="Back" aria-label="Back">&#8592;</button>Kiosk Satellite Intercom Gateway</h1>
 <div id="msg"></div>
 
-<h2>Intercom</h2>
+<h2><span class="grow">Intercom</span><button class="primary" onclick="save()">Save</button></h2>
 <fieldset>
  <label>Intercom key (same as on the kiosks) <span id="keyState" class="pill"></span></label>
  <input id="key" type="password" autocomplete="off" placeholder="Paste key – leave empty to keep the stored one" oninput="dirty()">
@@ -78,7 +80,7 @@ input[readonly]{background:#8881;cursor:default;opacity:.85}
 
 <h2>Bridges (SIP account → kiosks)</h2>
 <div id="bridges"></div>
-<p><button onclick="addBridge()">+ Bridge</button> <button class="primary" onclick="save()">Save</button></p>
+<p><button onclick="addBridge()">+ Bridge</button></p>
 
 <h2>Export / import</h2>
 <fieldset>
@@ -98,6 +100,17 @@ input[readonly]{background:#8881;cursor:default;opacity:.85}
 <pre id="log"></pre>
 
 <script>
+// Back to the Home Assistant page before this one. The page runs in an ingress iframe on HA's
+// own origin, so it can step HA's history; on its own it steps its own.
+function goBack(){
+  try{
+    if(window.top!==window){
+      if(window.top.history.length>1)window.top.history.back();else window.top.location.href='/';
+      return;
+    }
+  }catch(e){}
+  if(history.length>1)history.back();else location.href='/';
+}
 let cfg=null, found=[], mdns={enabled:false,listening:false}, unsaved=false, foundSig='';
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
