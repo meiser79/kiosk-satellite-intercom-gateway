@@ -527,3 +527,14 @@ func TestRelayReachesTheGateway(t *testing.T) {
 		t.Fatalf("other port: frame %d, stream %d, %q", kind, id, why)
 	}
 }
+
+func TestRelayAnswersTheKeepalive(t *testing.T) {
+	host, port := echoKiosk(t)
+	p, _ := dialIntercom(t, relayGateway(t, host, port), relayKey)
+	if err := p.c.WriteJSON(map[string]string{"type": "ping"}); err != nil {
+		t.Fatal(err)
+	}
+	if m := p.control(); m["type"] != "pong" {
+		t.Fatalf("answer to the keepalive: %v", m)
+	}
+}
