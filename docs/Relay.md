@@ -1,0 +1,195 @@
+# Relay for Intercom Satellite – concept
+
+As of 2026-12-04
+
+## Goal and overview
+
+Intercom Satellite should call kiosks and take their calls outside the home Wi-Fi too. For that, the Kiosk Satellite Intercom Gateway app becomes a relay. The intercom reaches it through Home Assistant ingress; Kiosk Satellite itself does not change.
+
+**Requirements**
+
+- No additional port open to the internet: access only through Home Assistant's external address (Nabu Casa or your own reverse proxy).
+- Sign-in with the HA account, plus the intercom key as before.
+- Calls, announcements and video work on the road as they do on the LAN.
+- On the home Wi-Fi the app keeps connecting directly, without going through the gateway.
+
+**Not goals (for now)**
+
+- Push through Google FCM: the app stays free of Google services and cloud accounts.
+- A relay without Home Assistant: the gateway is a Home Assistant app only.
+- Changes to Kiosk Satellite.
+
+## Architecture
+
+On the road, the intercom opens a single WebSocket tunnel to the gateway. On the LAN, the gateway stands in for the intercom; to the kiosks it looks like an ordinary peer.
+
+```
+                 wss, internet              ingress                 LAN
+┌─────────────────┐       ┌───────────────────┐       ┌─────────────────┐       ┌─────────────────┐
+│ Intercom, away     │ ◀───▶ │ Home Assistant    │ ◀───▶ │ Gateway app     │ ◀───▶ │ Kiosks          │
+│ tunnel client   │       │ Nabu Casa / proxy │       │ tunnel endpoint │       │ Kiosk Satellite │
+│ local proxy     │       │ TLS + sign-in     │       │ mDNS for intercoms │       │ unchanged       │
+│ server :2324    │       │ ingress           │       │ port P per intercom│       │                 │
+└─────────────────┘       └───────────────────┘       └─────────────────┘       └─────────────────┘
+        ┆                                                                               ▲
+        └┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ on the home Wi-Fi: direct, as today ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┘
+```
+
+Only the app and the gateway are new. On the home Wi-Fi the app connects to the kiosks directly, as it does today.
+
+## Gateway: tunnel endpoint behind ingress
+
+The gateway gets a WebSocket route `/relay/tunnel` on the ingress port 8099. Each connected intercom has exactly one tunnel, which carries its TCP connections side by side.
+
+- **Reachability:** Ingress requests come from `172.30.32.2`, which `main.go` already allows. The route sits next to the UI and needs no extra port.
+- **Sign-in in two steps:** Home Assistant checks the HA account. The app then sends a hello message with the intercom's id, its name and an HMAC token over the intercom key, as `IssueToken` already produces. Without a valid token the gateway closes the tunnel.
+- **Who is connected:** The gateway records the HA user from the `X-Remote-User-Id` header with the intercom and shows both in the UI.
+- **Multiplexing:** Binary WebSocket messages with a short header: type (1 byte: `open`, `opened`, `data`, `close`) and stream id (4 bytes). Each stream is a raw TCP connection. The app numbers its streams odd. Even ids are the gateway's, for connections from a kiosk to the intercom: it sends `open` with no target, the app connects to its own server and answers `opened` or `close`. At most 64 streams per intercom. The gateway does not need to understand the HTTP, WebSocket or audio inside, so video works with no extra effort.
+- **Limited targets:** The gateway opens outgoing streams only to kiosk addresses it knows from mDNS or from a bridge, but there to any port: a kiosk's call port may differ from its admin port, and the gateway learns it only from a query. Besides, it lets the intercom reach the gateway's own intercom ports (2325, 2326) at its LAN address: a bridge calling the intercom gives that address for the answer, the hangup and the call's other signals. So it never becomes an open proxy into the home network.
+- **Control messages:** WebSocket text messages with JSON, apart from the frames. The app starts with `hello` (id, name, version, `tls`, a token for the call id `relay`); `tls` says whether the app's server uses TLS. The gateway answers `welcome` with the kiosk list and the relay port P, `port: 0` when no port was free. When the list changes it sends `kiosks`.
+- **For every HA user:** The HA app sets `panel_admin: false`, so users without admin rights get an ingress session too. The gateway still serves its UI and API only to users whose `X-Remote-User-Groups` include `system-admin`. Ingress overwrites that header; a forged one does not get through (tested).
+
+## Gateway: mDNS stand-in and a port per intercom
+
+For each connected intercom, the gateway opens its own port P on the LAN and announces the intercom there over mDNS. The kiosks then take it for an ordinary peer. This matches what `FleetDiscovery.kt` and `intercom_manager.dart` in Kiosk Satellite expect:
+
+- **Announcement:** `ks-<intercom-id>._kiosk-satellite._tcp.local` with PTR, SRV, TXT (`id`, `name`, `version`, `port=P`, and `tls=1` only when the app's server uses TLS) and an A record with the gateway's LAN IP. The gateway takes that from the SIP setting "local IP", else from the interface multicast leaves from. The kiosk takes the address from the A record and keys peers by `id`, so several intercoms behind one IP are fine. The gateway does not take its own announcements from the network; it lists the intercoms in the tunnel itself, at its LAN IP and port P and marked *via relay*, so bridges find them and call them there.
+- **Timing:** Twice, a second apart, when the intercom connects, then every 30 seconds, and at most once a second when a kiosk asks. A kiosk drops a peer after three missed announcements (100 s).
+- **Disconnect:** When the tunnel ends, the gateway sends a goodbye (TTL 0) right away and closes port P. The kiosk then shows the intercom as offline. When the gateway app stops, it sends the goodbye for every intercom in the tunnel and for its own record, and announces nothing after it.
+- **Forwarding:** Every TCP connection on port P becomes a new even stream in the tunnel. The app connects it to its own server on `127.0.0.1:2324`. The gateway passes the kiosk's bytes on only after `opened`; on `close`, or no answer within 10 s, it closes the kiosk's connection.
+- **Ports:** The range 2330 to 2349 by default, set on the gateway's settings page (at most 1000 ports). After a change, intercoms whose port lies outside the new range are disconnected and get a new port when they reconnect. An intercom gets its last port again when it is free, so the kiosk need not check it again after a reconnect. When an intercom connects again, the gateway waits for the old tunnel to give its port back. With no port free, `welcome` says `port: 0`: calls from the intercom work, calls to it do not.
+- **No rewriting in the gateway:** In relay mode the app itself puts port P in its identity response and in `from.port`. For the sender's address, the kiosk takes the real source IP anyway, which is the gateway's.
+
+## App: sign-in, tunnel client, switching
+
+The app gets a tunnel client that sits in front of `Engine` and `IntercomServer`. Both stay largely unchanged.
+
+- **Settings:** The external HA address and a long-lived access token, which the user creates in HA under *Profile → Security* and pastes into the app. There is no OAuth sign-in.
+- **Storage:** The HA token is encrypted with a key in Android Keystore like the intercom key, left out of settings exports and backups, and can be revoked in HA under *Profile → Security*.
+- **Ingress session:** The app uses HA's WebSocket commands that users without admin rights may use too. `supervisor/ingress/info` with the HA app's slug returns the ingress path, `supervisor/ingress/session` the session, and `supervisor/ingress/validate_session` keeps it valid every 60 seconds. The app opens the tunnel on `wss://<ha><ingress path>/relay/tunnel` with the `ingress_session` cookie. `supervisor/api` is out, it is admin-only. The gateway tells the app its slug; the app does not search HA for it. The HA app learns its own slug from the Supervisor at `/addons/self/info`, which every app may read without extra rights, and announces itself over mDNS as `ks-gw-<id>._ks-intercom-gw._tcp.local` with `slug=<slug>` in the TXT record (every 30 s and on queries, like the intercoms). The app browses for that service next to the kiosks, saves the slug, and reconnects the relay when it changes. So the app has to be on the home network once after the HA app is installed; failing that, the gateway's settings page shows the slug with a copy button, and the app's remote access settings have a field for it.
+- **Outgoing:** In relay mode OkHttp gets a local SOCKS proxy (version 5 or 4a, no authentication) on `127.0.0.1` that sends every connection as a stream into the tunnel. `Engine` keeps calling kiosks at their LAN addresses.
+- **Incoming:** The client connects streams from the gateway to `127.0.0.1:2324`, the existing `IntercomServer`.
+- **Relay mode in `Engine`:** While the tunnel is up, the kiosks from the gateway's list join the kiosk list, marked as reached through the relay; only those use the SOCKS proxy, the TLS certificate check included. Toward them the identity response and `from.port` name port P instead of 2324. A call through the tunnel arrives from `127.0.0.1`; the app reaches that kiosk at the LAN address from the gateway's list, through the relay.
+- **Switching:** A kiosk found over mDNS is reached directly and replaces a relayed entry. Once a kiosk answers directly, the app pauses the tunnel and the gateway sends its goodbye; when no kiosk answers directly any more (checked every 20 seconds), the tunnel comes back. Open: right after returning home the gateway's announcement and the intercom's own both exist until the first kiosk has answered directly, and a kiosk that takes the goodbye last may show the intercom offline until the intercom's next announcement.
+
+## Desktop App
+
+Intercom Satellite Desktop (Qt, Linux) has the same relay client, `Relay` in `src/Relay.cpp`, with the same tunnel protocol, problem codes, pausing at home and close reasons.
+
+- **Settings:** HA address, token and slug in `~/.config/intercom-satellite/settings.conf`, which only the user can read, like the intercom key. The slug comes from the same mDNS announcement `_ks-intercom-gw._tcp`.
+- **Outgoing:** A local SOCKS5 proxy on `127.0.0.1`. Only kiosks marked as reached through the relay get it: a second `QNetworkAccessManager` for their requests, `QWebSocket::setProxy` for the call's audio and video, and the TLS certificate check through the proxy too.
+- **Incoming:** Streams from the gateway go to the app's own server on `127.0.0.1`, at 2324, or 2325 with TLS.
+- **Reachability:** A computer has no Doze, so it pings every 30 seconds: Home Assistant with WebSocket pings, the gateway with `ping` in the tunnel, and confirms the session with `validate_session` every 60 seconds. A side that answered pings before and does not answer within 15 seconds is gone, and the tunnel opens anew; one that never answered (an older gateway, a proxy that keeps pings to itself) is not judged by it. A new network, a network that is back, or a gap in the pings longer than a minute (standby) first asks the kiosks from the relay directly at their LAN addresses; one that answers takes the relay into its pause at home, and the window switches to the local address once, without the tunnel coming back in between. Their answer counts as their check: kiosks answer one identity request a second from an address. Otherwise the tunnel connects again after 4 seconds, without waiting for the backoff. Qt's `QNetworkInformation` reports the network.
+- **Tests:** `tests/relay_test.cpp` against a simulated HA and gateway: sign-in, slug, refusals, streams both ways, SOCKS, pausing and reconnecting.
+
+## Call flows
+
+In both directions the kiosk sees the gateway as the peer. Tokens, signals and audio pass end to end between app and kiosk, unchanged.
+
+**Intercom calls a kiosk**
+
+1. The app knows the kiosk from the gateway's kiosk list.
+2. `Engine` sends `POST /api/intercom/call` to the kiosk's LAN address. The local proxy puts the connection into the tunnel, and the gateway opens it to the kiosk.
+3. The call carries `from.port = P`. The kiosk keeps the gateway's IP and port P as the peer.
+4. The kiosk sends its answer, hang-up and other signals to gateway:P. The gateway passes them through the tunnel to `IntercomServer`.
+5. Audio and video WebSockets go through the tunnel as streams the same way.
+
+**Kiosk calls the intercom**
+
+1. The gateway announces the intercom over mDNS, and the kiosk queries `GET /api/intercom/identity` at gateway:P. The app answers through the tunnel with port P.
+2. The kiosk sends `POST /api/intercom/call` to gateway:P. The app rings, and `wakeForIncoming` keeps the CPU awake for a moment.
+3. Answering, audio and video go through the tunnel as above.
+4. When the intercom is not connected, there is no announcement, and the kiosk shows it as offline.
+
+## Reachability and battery
+
+On the road the intercom is reachable only while the tunnel is open. This is the most expensive part of the concept and has to be measured.
+
+- **Doze:** The app is already exempt from battery optimization, so it keeps network access in Doze.
+- **Keepalive:** Mobile carriers' NATs close quiet connections after a few minutes, so the app sends a ping at regular intervals. The starting value, about 4 minutes, is adjusted after measuring. `AlarmManager.setAndAllowWhileIdle` sets the timer, because threads and OkHttp's ping interval do not run while the CPU sleeps. Exact alarms would need another permission, which we avoid.
+- **Waking for calls:** Data arriving on the socket wakes the device. The app then takes the short wake lock from `wakeForIncoming`; during the call `stayAwake` keeps the CPU awake. This fits the change from 1.0.1.
+- **Reconnecting:** On a network change, and after a drop with a growing pause. `ConnectivityManager.NetworkCallback` reports network changes, so `ACCESS_NETWORK_STATE` returns to the manifest.
+- **Regular checks (done):** The app checks its kiosks every 20 seconds. Kiosks behind the relay are checked only while the app is on screen, and once when the tunnel comes up or the gateway's kiosk list changes; otherwise each check would go through the tunnel over mobile data and keep the radio up. On mobile data alone the kiosks on the home network are not tried, only shown as unreachable, and mDNS does not resolve again. Whether the intercom takes calls (notification, widgets, tile) is no longer polled every 5 seconds but checked on events: settings, Android's Do not disturb, screen on, and the end of a snooze or the quiet hours.
+- **Wi-Fi locks (done):** The Wi-Fi lock that kept Wi-Fi out of power save is held only from the ring to the end of a call; calls coming in still arrive between calls, a moment later. Since Android 14 `WIFI_MODE_FULL_HIGH_PERF` is replaced by `WIFI_MODE_FULL_LOW_LATENCY`, which works only with the screen on and the app in the foreground. There is no multicast lock: NsdManager answers the kiosks' mDNS queries while the intercom sleeps, and a restarted Echo Show found the sleeping intercom at once without it.
+
+## Reverse proxy: idle timeouts
+
+A reverse proxy in front of Home Assistant can close the tunnel when nothing passes for a while. The keepalive interval must stay below that limit.
+
+- **NGINX Home Assistant SSL proxy app:** Its template (`nginx.conf.gtpl` in `home-assistant/app-nginx-proxy`) sets no `proxy_read_timeout`, so nginx's default of 60 seconds applies. A tunnel that is quiet for 60 seconds would be closed.
+- **Fix without changing the app:** The template includes a file of your own in its server block, and `location /` inherits its settings:
+    1. In the NGINX app's configuration, set `customize.active: true`; `default: nginx_proxy_default*.conf` can stay.
+    2. Create `/share/nginx_proxy_default_relay.conf` with `proxy_read_timeout 600s;` and `proxy_send_timeout 600s;`.
+    3. Restart the NGINX app.
+- **Effect:** Quiet connections then last 10 minutes instead of 60 seconds. The HA frontend is not affected, since it pings more often anyway.
+- **Fallback:** The gateway's ping interval is configurable. Pinging every 50 seconds works without changing the proxy, but wakes the intercom each time and costs noticeable battery.
+- **Documentation:** The gateway's docs describe this setting for the NGINX app; other proxies need the same kind of change.
+- **Tested:** Without the change, a quiet connection dropped between 30 and 90 seconds. With 600 s it held for 9 minutes, so HA Core and the Supervisor do not close it within that time.
+
+## Security
+
+From outside, only Home Assistant is reachable, as it already is today. The relay adds no public port.
+
+- **Two keys:** Only someone with a valid HA token who also knows the intercom key gets into the relay.
+- **Encryption on the road:** TLS from Home Assistant (Nabu Casa or a reverse proxy) up to ingress. On the LAN, traffic runs as today, encrypted only when the kiosks use TLS.
+- **No open proxy:** The gateway opens streams only to known kiosks, not to other devices on the home network.
+- **Ports on the LAN:** Port P is as reachable on the home network as port 2324 on the intercom is today. Every call on it still needs a token signed with the intercom key.
+- **Revoking:** A lost intercom is locked out by deleting its HA token in Home Assistant. The gateway's UI shows which HA user connected which intercom and can close single tunnels.
+- **The key's limits:** It signs, it does not encrypt. Anyone on the LAN who knows the key can call, as before.
+
+## Results of step 1
+
+The path through ingress works for every HA user once the NGINX app's timeout is raised. Tested on 2026-12-04 with a probe tool and test routes (`/relay/ping`, `/relay/echo`) that were removed again once the tunnel worked.
+
+| Question | Result |
+| --- | --- |
+| Sign-in with a long-lived token | works, for admins and normal users |
+| Ingress session without admin rights | works through `supervisor/ingress/session` when the HA app sets `panel_admin: false`; `supervisor/api` is admin-only |
+| Ingress path without admin rights | `supervisor/ingress/info` returns it |
+| Headers from ingress | `X-Remote-User-Id`, `-Name`, `-Display-Name`, `-Groups` (`system-admin` or `system-users`), `X-Real-Ip` |
+| Forged admin header | overwritten; the settings still answer 403 |
+| Quiet connection, NGINX unchanged | drops between 30 and 90 s |
+| Quiet connection, NGINX at 600 s | holds for 9 minutes; the session stays valid with `validate_session` every 60 s (tested for 16 minutes) |
+
+## Results of steps 2 to 5
+
+Tested on 2026-12-04 with a Pixel 9a (app `1.0.2-relay11`), seven kiosks including an Echo Show, and the gateway `0.1.6-relay10` behind the NGINX app.
+
+| Question | Result |
+| --- | --- |
+| Finding the gateway app's slug | the gateway announces it over mDNS (`_ks-intercom-gw._tcp`); no search through `get_panels` or `get_states` |
+| Kiosk list over the relay | the gateway's kiosks appear in the app, the intercom itself left out |
+| Intercom calls a kiosk over mobile data | works |
+| Kiosk calls the intercom over mobile data | works |
+| Kiosks' identity probes through the tunnel | all come from `127.0.0.1`; with the relay on the app no longer limits them to one per second, otherwise all but one kiosk showed the intercom as checking |
+| Wi-Fi to mobile data | the kiosks show the intercom as checking for a moment, then reachable |
+| Mobile data back to Wi-Fi | the tunnel pauses, the app shows it, the intercom is called directly |
+| Intercom away in the gateway's kiosk list | listed under *Kiosks on the network* as *via relay*, at the gateway's LAN IP and port P; its bridge shows it as found |
+| Video call between intercom and kiosk over mobile data | works |
+| Someone else's Wi-Fi (an intercom's hotspot on mobile data) | calls work both ways; the relay stays up, as no kiosk answers directly there, and the app shows *Via Home Assistant* |
+| Bridge (Asterisk) calls the intercom over mobile data | works, sound both ways; needs the gateway's own intercom port open in the tunnel, else the call ends as soon as it is answered |
+| Why a tunnel ended | the gateway logs it: closed by the app with its reason (paused, stopped, reconnecting), broken connection, or ended by the gateway |
+
+## Open questions and tests
+
+These points cannot be settled from the code and must be tested on a real installation before building.
+
+- [ ] Does the tunnel with keepalive hold for hours, on a mobile network too?
+- [ ] Nabu Casa, not testable here, waiting for a user who has it: does it close quiet connections, and is its bandwidth enough for video? Audio needs about 256 kbit/s each way.
+- [x] Which fields of the identity response name the call port? `endpoint.port`; through the relay it names P (tested).
+- [x] How long does switching between relay and LAN take? A moment either way (tested); duplicate announcements of the same id did not show.
+- [ ] Which keepalive interval keeps the connection open on German mobile networks, and how much battery does it cost per day?
+
+## Implementation steps
+
+Settle the ingress questions first, then build the gateway with a test client, and only then the app. *Done* marks a step that is built and tested on a real installation.
+
+1. **Check ingress (done):** A small test app, or a branch of the gateway, with an echo WebSocket route. Use it to test the session, admin rights and how long a connection holds through our own public access with the NGINX app.
+2. **Gateway, tunnel (done):** Route `/relay/tunnel`, hello with token check, streams, control messages. Tests in `tests/` with a simulated intercom.
+3. **Gateway, mDNS and ports (done):** Announcement per intercom, goodbye, port range, forwarding on port P. Tested with a simulated intercom and kiosk; whether a real kiosk reads the announcement shows only in the test with the app.
+4. **App, tunnel client (done):** Settings with HA address and token, local SOCKS proxy, streams to the app's own server (2324, or 2325 with TLS). Tested against a simulated HA and gateway. Until step 5, all kiosk connections go through the tunnel while it is up, at home too.
+5. **App, relay mode (done, tested with real kiosks):** Port P in identity and `from.port`, kiosk list from the gateway, calls through the tunnel mapped to the kiosk's LAN address, switching between LAN and relay.
+6. **App, reachability:** Keepalive through `AlarmManager`, reconnecting, `ACCESS_NETWORK_STATE` back in the manifest.
+7. **Field test (in progress: battery over a day, two intercoms away):** Mobile network, our own public access with the NGINX app, video, one day of battery measurement. Nabu Casa once a user can test it.
+8. **Desktop App, relay (done):** The same client in Qt, see *Desktop App*.
+9. **Wrap-up:** Documentation in both repositories, releases of the app and the gateway.
