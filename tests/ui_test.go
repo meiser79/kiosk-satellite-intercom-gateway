@@ -14,8 +14,8 @@ func asAdmin(r *http.Request) *http.Request {
 	return r
 }
 
-// Only Home Assistant's ingress proxy and the HA app itself reach the UI;
-// with host networking its port is open on the LAN.
+// Only Home Assistant's ingress proxy reaches the UI; with host networking
+// its port is open on the LAN and on the HA host.
 func TestUIIngressOnly(t *testing.T) {
 	ui := gateway.IngressOnly(gateway.NewUI(nil, nil, &gateway.LogBuffer{}))
 	// Ingress marks the user an admin; the settings answer then.
@@ -24,7 +24,9 @@ func TestUIIngressOnly(t *testing.T) {
 		want int
 	}{
 		{"172.30.32.2:41000", 200},
-		{"127.0.0.1:41000", 200},
+		// The HA host itself: any process there could forge ingress's headers.
+		{"127.0.0.1:41000", 403},
+		{"[::1]:41000", 403},
 		{"192.168.1.20:41000", 403},
 		{"172.30.32.3:41000", 403},
 	} {

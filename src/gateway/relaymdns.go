@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // The relay stands in for each connected intercom on the LAN (docs/Relay.md,
@@ -148,8 +150,14 @@ func (r *Relay) announce(t *tunnel, ttl uint32) {
 	if ttl > 0 && cur != t || ttl == 0 && cur != nil && cur != t {
 		return
 	}
+	// An intercom back home announces itself under the same name: a goodbye would
+	// take its own records back.
+	if ttl == 0 && t.home.Load() {
+		return
+	}
 	d := r.disc()
-	if d == nil || t.port == 0 {
+	port := t.portNow()
+	if d == nil || port == 0 {
 		return
 	}
 	ip := r.lanIP()
@@ -157,7 +165,7 @@ func (r *Relay) announce(t *tunnel, ttl uint32) {
 		log.Printf("relay: no LAN address to announce intercom %q at", t.name)
 		return
 	}
-	d.Send(IntercomAnnouncement(t.id, t.name, t.version, t.port, t.tls, ip, ttl))
+	d.Send(IntercomAnnouncement(t.id, t.name, t.version, port, t.tls, ip, ttl))
 }
 
 // Goodbye takes back the gateway's and the intercoms' records as the gateway
@@ -179,8 +187,8 @@ func (r *Relay) Goodbye() {
 		d.Send(GatewayAnnouncement(r.store.Get().GatewayID, slug, Version, ip, 0))
 	}
 	for _, t := range r.tunnels() {
-		if t.port != 0 {
-			d.Send(IntercomAnnouncement(t.id, t.name, t.version, t.port, t.tls, ip, 0))
+		if port := t.portNow(); port != 0 {
+			d.Send(IntercomAnnouncement(t.id, t.name, t.version, port, t.tls, ip, 0))
 		}
 	}
 }
@@ -241,6 +249,43 @@ func (r *Relay) Relayed() []DiscoveredKiosk {
 	return out
 }
 
+// AtHome asks an intercom that announced itself on the home network whether
+// its tunnel still answers, and ends it if not: one whose close got lost with
+// the mobile network would otherwise stay listed at the gateway, reachable by
+// no one, until relayIdle. No goodbye follows; the intercom's own records stand.
+func (r *Relay) AtHome(id string) {
+	r.mu.Lock()
+	t := r.intercoms[id]
+	r.mu.Unlock()
+	if t == nil || t.home.Swap(true) {
+		return
+	}
+	go t.askAlive()
+}
+
+// askAlive pings the intercom through its tunnel once it was heard on the home
+// network. A tunnel whose close got lost with the mobile network does not
+// answer and ends; one that answers stays, as the intercom takes the relay on
+// purpose, and relayIdle ends it should it go silent later.
+func (t *tunnel) askAlive() {
+	select {
+	case <-t.pong: // an answer to no question of this one
+	default:
+	}
+	if err := t.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(relayWriteWait)); err == nil {
+		select {
+		case <-t.pong:
+			log.Printf("relay: intercom %q announced itself on the home network but answers through its tunnel, keeping it", t.name)
+			return
+		case <-t.finished:
+			return
+		case <-time.After(t.relay.askTime()):
+		}
+	}
+	log.Printf("relay: intercom %q announced itself on the home network and does not answer through its tunnel, ending it", t.name)
+	t.end("the intercom is on the home network")
+}
+
 // Announces is whether the gateway announces this id itself, so its own
 // announcements do not come back as a kiosk.
 func (r *Relay) Announces(id string) bool {
@@ -287,13 +332,13 @@ func (r *Relay) Reload() {
 	min, max := r.rangeLocked()
 	var drop []*tunnel
 	for _, t := range r.intercoms {
-		if min != 0 && (t.port < min || t.port > max) {
+		if p := t.portNow(); min != 0 && (p < min || p > max) {
 			drop = append(drop, t)
 		}
 	}
 	r.mu.Unlock()
 	for _, t := range drop {
-		t.end(fmt.Sprintf("port %d is outside the new range %d-%d", t.port, min, max))
+		t.end(fmt.Sprintf("port %d is outside the new range %d-%d", t.portNow(), min, max))
 	}
 }
 

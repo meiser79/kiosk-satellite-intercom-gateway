@@ -40,11 +40,14 @@ func (b *LogBuffer) Text() string {
 }
 
 // ingressPeers are the only clients the UI answers: Home Assistant's
-// ingress proxy, and the HA app itself.
-var ingressPeers = map[string]bool{"172.30.32.2": true, "127.0.0.1": true, "::1": true}
+// ingress proxy. Not 127.0.0.1: with host networking that is the HA host,
+// where any process or other app could send ingress's X-Remote-User-*
+// headers itself and pass for an administrator.
+var ingressPeers = map[string]bool{"172.30.32.2": true}
 
 // IngressOnly refuses every client but Home Assistant's ingress proxy. With
-// host networking the UI's port is open on the LAN; this keeps it closed.
+// host networking the UI's port is open on the LAN; this keeps it closed,
+// and only then are ingress's headers about the user to be believed.
 func IngressOnly(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
