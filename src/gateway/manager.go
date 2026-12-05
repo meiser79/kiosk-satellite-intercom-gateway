@@ -208,7 +208,9 @@ func routeIP(host string, port int) string {
 	return c.LocalAddr().(*net.UDPAddr).IP.String()
 }
 
-// inviteLegs probes and rings every kiosk of the bridge in parallel.
+// inviteLegs probes and rings every kiosk of the bridge in parallel. The
+// caller hears it ring as soon as the first kiosk rings, not only once the
+// slowest one has answered or failed.
 func (r *callRun) inviteLegs(kind string) {
 	for _, k := range r.br.Kiosks {
 		r.legs = append(r.legs, &leg{id: randHex(8), kiosk: k, run: r})
@@ -245,6 +247,10 @@ func (r *callRun) inviteLegs(kind string) {
 				port = r.m.sigTLSPort
 			}
 			l.status = r.ic.invite(ctx, info, l.id, kind, routeIP(info.Host, info.CallPort), port, r.c.CallerLabel())
+			if kind == "call" && (l.status == "ringing" || l.status == "auto") {
+				r.c.Ringing()
+				r.setState("ringing")
+			}
 		}(l)
 	}
 	wg.Wait()
@@ -459,11 +465,27 @@ func (r *callRun) session(rtp *rtpSession, links []*link, legs []*leg, announce 
 		close(allEnded)
 	}()
 	kioskHungUp := false
-	select {
-	case <-r.c.Done():
-	case <-allEnded:
-		kioskHungUp = true
-		r.c.Hangup()
+	for over := false; !over; {
+		select {
+		case <-r.c.Done():
+			over = true
+		case <-allEnded:
+			kioskHungUp = true
+			r.c.Hangup()
+			over = true
+		case ev := <-r.events:
+			// A kiosk's hangup ends its part even when its audio socket hangs,
+			// as it may through the relay over mobile data.
+			if ev.action != "hangup" {
+				continue
+			}
+			for i, l := range legs {
+				if l == ev.leg {
+					log.Printf("call %s: %s hung up", r.c.callID, l.kiosk.Name)
+					links[i].hangup()
+				}
+			}
+		}
 	}
 	close(sessDone)
 	for _, l := range links {

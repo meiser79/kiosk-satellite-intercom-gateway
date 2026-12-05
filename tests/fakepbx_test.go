@@ -150,6 +150,23 @@ func (p *fakePBX) wait(want int, d time.Duration) *msg {
 	}
 }
 
+// request returns the next request with this method from the gateway.
+func (p *fakePBX) request(method string, d time.Duration) *msg {
+	p.t.Helper()
+	dl := time.After(d)
+	for {
+		select {
+		case m := <-p.in:
+			if m.isReq() && m.method() == method {
+				return m
+			}
+		case <-dl:
+			p.t.Fatalf("timeout waiting for %s", method)
+			return nil
+		}
+	}
+}
+
 // checkOrigin fails unless the answer's o= line carries decimal session id
 // and version, as RFC 4566 and Asterisk require.
 func checkOrigin(t *testing.T, ok *msg) {

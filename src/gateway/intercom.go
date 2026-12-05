@@ -265,6 +265,14 @@ func (l *link) send(frame []byte) {
 
 func (l *link) close() { l.once.Do(func() { close(l.quit) }) }
 
+// hangup ends the link because the kiosk said it hung up: it counts as ended
+// at once, and its socket is cut if the goodbye does not get through in time.
+func (l *link) hangup() {
+	l.close()
+	l.markEnded()
+	time.AfterFunc(time.Second, func() { l.conn.Close() })
+}
+
 func (l *link) writer() {
 	defer l.markEnded()
 	if err := l.conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"talk","on":true}`)); err != nil {

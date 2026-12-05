@@ -366,3 +366,101 @@ func TestWidebandCallWithG722(t *testing.T) {
 	pbx.send("BYE", "call-w@pbx", 2, toTag, nil)
 	pbx.wait(200, 3*time.Second)
 }
+
+// Media is taken only from the address in the SDP: packets from elsewhere are
+// not played, and the gateway does not start sending there.
+func TestRTPOnlyFromTheOfferedAddress(t *testing.T) {
+	k, pbx, ok, toTag := answered(t, "0\r\na=rtpmap:0 PCMU/8000")
+	other, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.2")})
+	if err != nil {
+		t.Skip("no 127.0.0.2 here:", err)
+	}
+	defer other.Close()
+	gw := mediaAddr(ok)
+	loud := make([]byte, 160)
+	for i := range loud {
+		loud[i] = audio.UlawEncode(int16(8000 * math.Sin(2*math.Pi*400*float64(i)/8000)))
+	}
+	for i := 0; i < 30; i++ {
+		other.WriteToUDP(rtpPacket(0, uint16(i), uint32(160*i), loud), gw)
+		time.Sleep(20 * time.Millisecond)
+	}
+	var peak int16
+	for len(k.frames) > 0 {
+		for _, v := range samples(<-k.frames) {
+			if v > peak {
+				peak = v
+			}
+		}
+	}
+	if peak > 100 {
+		t.Fatalf("a stranger's RTP reached the kiosk: peak %d", peak)
+	}
+	other.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if _, _, err := other.ReadFromUDP(make([]byte, 2048)); err == nil {
+		t.Fatal("the gateway sends its audio to the stranger")
+	}
+	pbx.send("BYE", "call-w@pbx", 2, toTag, nil)
+	pbx.wait(200, 3*time.Second)
+}
+
+// The caller hears it ring as soon as one kiosk rings, not only once the
+// slowest kiosk has answered.
+func TestRingingDoesNotWaitForTheSlowestKiosk(t *testing.T) {
+	_, pbx := setup(t, testKey, newFakeKiosk(t, testKey, "ring"), newFakeKiosk(t, testKey, "slow"))
+	start := time.Now()
+	pbx.invite("call-r@pbx")
+	pbx.wait(180, 5*time.Second)
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("180 Ringing came after %v", d)
+	}
+	pbx.send("CANCEL", "call-r@pbx", 1, "", nil)
+}
+
+// A kiosk's hangup signal ends the call even when its audio socket stays
+// open, as a link over mobile data may hang.
+func TestHangupSignalEndsTheCall(t *testing.T) {
+	k := newFakeKiosk(t, testKey, "hangup")
+	_, pbx := setup(t, testKey, k)
+	pbx.invite("call-h@pbx")
+	ok := pbx.wait(200, 8*time.Second)
+	pbx.send("ACK", "call-h@pbx", 1, param(ok.get("to"), "tag"), nil)
+	bye := pbx.request("BYE", 5*time.Second)
+	pbx.conn.WriteToUDP(reply(bye, 200, "OK", param(ok.get("to"), "tag")), pbx.gw)
+}
+
+// A new SSRC whose numbers start far below the old ones, as after a transfer,
+// is played: the kiosk hears the tone that follows.
+func TestAudioFollowsANewSource(t *testing.T) {
+	k, pbx, ok, toTag := answered(t, "0\r\na=rtpmap:0 PCMU/8000")
+	gw := mediaAddr(ok)
+	quiet, loud := make([]byte, 160), make([]byte, 160)
+	for i := range loud {
+		quiet[i] = audio.UlawEncode(0)
+		loud[i] = audio.UlawEncode(int16(8000 * math.Sin(2*math.Pi*400*float64(i)/8000)))
+	}
+	for i := 0; i < 20; i++ {
+		pkt := rtpPacket(0, uint16(30000+i), uint32(160*i), quiet)
+		pbx.rtp.WriteToUDP(pkt, gw)
+		time.Sleep(20 * time.Millisecond)
+	}
+	for i := 0; i < 40; i++ {
+		pkt := rtpPacket(0, uint16(100+i), uint32(160*i), loud)
+		binary.BigEndian.PutUint32(pkt[8:], 0x1234)
+		pbx.rtp.WriteToUDP(pkt, gw)
+		time.Sleep(20 * time.Millisecond)
+	}
+	var peak int16
+	for len(k.frames) > 0 {
+		for _, v := range samples(<-k.frames) {
+			if v > peak {
+				peak = v
+			}
+		}
+	}
+	if peak < 3000 {
+		t.Fatalf("the new source is not heard: peak %d", peak)
+	}
+	pbx.send("BYE", "call-w@pbx", 2, toTag, nil)
+	pbx.wait(200, 3*time.Second)
+}
