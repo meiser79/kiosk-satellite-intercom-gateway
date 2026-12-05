@@ -167,16 +167,27 @@ func NewRelay(store *Store, disc func() *Discovery) *Relay {
 		ports: map[string]int{}, used: map[int]bool{}}
 }
 
-// Kiosks is what an intercom may connect to: the kiosks heard over mDNS and
-// those entered in a bridge.
-func (r *Relay) Kiosks() []RelayKiosk {
+// Kiosks is what the intercoms may connect to: the kiosks heard over mDNS, those
+// entered in a bridge, and the intercoms in the tunnel.
+func (r *Relay) Kiosks() []RelayKiosk { return r.kiosksFor("") }
+
+// kiosksFor is Kiosks as one intercom gets it: without itself. The other intercoms
+// in the tunnel are there at the gateway's address and their port, as the
+// kiosks reach them, so two intercoms away from home call each other too.
+func (r *Relay) kiosksFor(self string) []RelayKiosk {
 	out := []RelayKiosk{}
 	seen := map[string]bool{}
+	for _, k := range r.Relayed() {
+		seen[k.ID] = true
+		if k.ID != self {
+			out = append(out, RelayKiosk{k.ID, k.Name, k.Address, k.Port, k.TLS})
+		}
+	}
 	if d := r.disc(); d != nil {
 		for _, k := range d.List() {
 			// An intercom in the tunnel is not on the network, though it may still be
-			// listed from before it left; it never gets itself as a kiosk.
-			if r.Announces(k.ID) {
+			// listed from before it left.
+			if k.Relay || r.Announces(k.ID) || seen[k.ID] {
 				continue
 			}
 			out = append(out, RelayKiosk{k.ID, k.Name, k.Address, k.Port, k.TLS})
@@ -187,7 +198,7 @@ func (r *Relay) Kiosks() []RelayKiosk {
 	for _, b := range r.store.Get().Bridges {
 		for _, k := range b.Kiosks {
 			// An intercom a bridge rings is in the tunnel now, not at the address it
-			// was added with; it never gets itself as a kiosk either.
+			// was added with; it is listed there already, or it is the asker.
 			if k.ID != "" && r.Announces(k.ID) {
 				continue
 			}
@@ -207,21 +218,33 @@ func (r *Relay) Kiosks() []RelayKiosk {
 	return out
 }
 
-// allowed is whether addr is on a kiosk, or the gateway's own intercom port.
-// Any port on a kiosk: its intercom listener need not be its admin port.
-func (r *Relay) allowed(addr string) bool {
+// allowed is whether the intercom self may connect to addr: any port on a kiosk,
+// as its intercom listener need not be its admin port; on the gateway's own
+// address only its intercom ports and another intercom's port.
+func (r *Relay) allowed(addr, self string) bool {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return false
 	}
-	// A bridge calling the intercom gives the gateway's own address for the
-	// answer, the hangup and the rest of the call's signals.
-	if p, err := strconv.Atoi(port); err == nil && r.selfPorts[p] {
-		if ip := r.lanIP(); ip != nil && ip.String() == host {
+	if ip := r.lanIP(); ip != nil && ip.String() == host {
+		p, err := strconv.Atoi(port)
+		if err != nil {
+			return false
+		}
+		// A bridge calling the intercom gives the gateway's own address for the
+		// answer, the hangup and the rest of the call's signals.
+		if r.selfPorts[p] {
 			return true
 		}
+		// Not any other port: Home Assistant and its apps listen there too.
+		for _, k := range r.Relayed() {
+			if k.Port == p && k.ID != self {
+				return true
+			}
+		}
+		return false
 	}
-	for _, k := range r.Kiosks() {
+	for _, k := range r.kiosksFor(self) {
 		if k.Address == host {
 			return true
 		}
@@ -266,6 +289,20 @@ func (r *Relay) add(t *tunnel) {
 	}
 }
 
+// kickOthers tells the other intercoms at once that t came or went, rather than
+// with their next look at the list.
+func (r *Relay) kickOthers(t *tunnel) {
+	for _, o := range r.tunnels() {
+		if o == t {
+			continue
+		}
+		select {
+		case o.kick <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (r *Relay) remove(t *tunnel) {
 	r.mu.Lock()
 	if r.intercoms[t.id] == t {
@@ -289,7 +326,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	t := &tunnel{relay: r, conn: conn, user: req.Header.Get("X-Remote-User-Name"), addr: addr,
 		streams: map[uint32]*stream{}, since: time.Now(), finished: make(chan struct{}),
-		pong: make(chan struct{}, 1)}
+		kick: make(chan struct{}, 1), pong: make(chan struct{}, 1)}
 	defer close(t.finished)
 	if err := t.hello(); err != nil {
 		log.Printf("relay: tunnel from %s refused: %v", addr, err)
@@ -306,8 +343,10 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		log.Printf("relay: no free port for intercom %q, kiosks cannot call it", t.name)
 	}
 	log.Printf("relay: intercom %q (%s) connected for HA user %q from %s, port %d", t.name, t.id, t.user, addr, t.port)
+	r.kickOthers(t)
 	t.run()
 	r.remove(t)
+	r.kickOthers(t)
 	if t.ln != nil {
 		t.ln.Close()
 		r.release(t.port)
@@ -328,6 +367,7 @@ type tunnel struct {
 	user, addr        string
 	since             time.Time
 	finished          chan struct{} // closed once the port is given back
+	kick              chan struct{} // another intercom came or went: its list changed
 	home              atomic.Bool   // the intercom announced itself on the home network
 	pong              chan struct{} // the intercom answered the gateway's ping
 
@@ -449,7 +489,7 @@ func (t *tunnel) hello() error {
 }
 
 func (t *tunnel) run() {
-	kiosks := t.relay.Kiosks()
+	kiosks := t.relay.kiosksFor(t.id)
 	if err := t.sendJSON(map[string]any{"type": "welcome", "gateway": t.relay.store.Get().GatewayID,
 		"version": Version, "port": t.port, "kiosks": kiosks}); err != nil {
 		t.setReason("could not send the welcome: " + err.Error())
@@ -540,16 +580,17 @@ func (t *tunnel) watchKiosks(done chan struct{}, last []RelayKiosk) {
 		case <-done:
 			return
 		case <-tick.C:
-			kiosks := t.relay.Kiosks()
-			now, _ := json.Marshal(kiosks)
-			if string(now) == string(sent) {
-				continue
-			}
-			if t.sendJSON(map[string]any{"type": "kiosks", "kiosks": kiosks}) != nil {
-				return
-			}
-			sent = now
+		case <-t.kick:
 		}
+		kiosks := t.relay.kiosksFor(t.id)
+		now, _ := json.Marshal(kiosks)
+		if string(now) == string(sent) {
+			continue
+		}
+		if t.sendJSON(map[string]any{"type": "kiosks", "kiosks": kiosks}) != nil {
+			return
+		}
+		sent = now
 	}
 }
 
@@ -569,7 +610,7 @@ func (t *tunnel) open(id uint32, addr string) {
 	case n >= relayMaxStreams:
 		_ = t.send(frameClose, id, []byte("too many streams"))
 		return
-	case !t.relay.allowed(addr):
+	case !t.relay.allowed(addr, t.id):
 		log.Printf("relay: intercom %q may not connect to %s: not a kiosk", t.name, addr)
 		_ = t.send(frameClose, id, []byte("not a kiosk"))
 		return

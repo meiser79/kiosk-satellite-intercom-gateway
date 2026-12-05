@@ -505,8 +505,8 @@ func TestRelayIntercomIsFound(t *testing.T) {
 	if l := d.List(); len(l) != 1 || l[0].ID != "intercom-1" {
 		t.Fatalf("list: %+v", l)
 	}
-	if ks := mgr.Relay().Kiosks(); len(ks) != 0 {
-		t.Fatalf("the intercom got itself as a kiosk: %+v", ks)
+	if ks, _ := welcome["kiosks"].([]any); len(ks) != 0 {
+		t.Fatalf("the intercom got itself as a kiosk: %v", ks)
 	}
 }
 
@@ -708,10 +708,91 @@ func TestRelayLeavesTheBridgesIntercomOut(t *testing.T) {
 			t.Fatalf("the intercom got itself: %v", welcome["kiosks"])
 		}
 	}
-	// Nor does another intercom see it there: it is not at home.
+	// Another intercom sees it in the tunnel, not at its old address.
 	_, other := dialIntercomAs(t, url, relayKey, "intercom-2")
-	if n := len(other["kiosks"].([]any)); n != 1 {
-		t.Fatalf("intercom-2 sees %d kiosks: %v", n, other["kiosks"])
+	for _, k := range other["kiosks"].([]any) {
+		if k.(map[string]any)["address"] == "192.168.1.77" {
+			t.Fatalf("intercom-2 sees it at home: %v", other["kiosks"])
+		}
+	}
+}
+
+// Two intercoms away from home see each other at the gateway's address and their
+// port, and reach each other through it. Other ports there stay closed: Home
+// Assistant and its apps listen on that address too.
+func TestRelayIntercomsReachEachOther(t *testing.T) {
+	store, err := gateway.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(gateway.Config{IntercomKey: relayKey,
+		SIP: gateway.SIPConfig{Server: "pbx", LocalIP: "127.0.0.1", RTPMin: 10000, RTPMax: 10100}}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := gateway.NewManager(store, 0, 0)
+	mgr.Relay().SetPorts(0, 0)
+	srv := httptest.NewServer(gateway.NewUI(store, mgr, &gateway.LogBuffer{}))
+	t.Cleanup(srv.Close)
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/relay/tunnel"
+
+	pixel, w1 := dialIntercomAs(t, url, relayKey, "intercom-1")
+	if ks := w1["kiosks"].([]any); len(ks) != 0 {
+		t.Fatalf("intercom-1 alone sees %v", ks)
+	}
+	pixelPort := int(w1["port"].(float64))
+	desktop, w2 := dialIntercomAs(t, url, relayKey, "desktop-1")
+	ks := w2["kiosks"].([]any)
+	if len(ks) != 1 {
+		t.Fatalf("desktop-1 sees %v", ks)
+	}
+	if k := ks[0].(map[string]any); k["id"] != "intercom-1" || k["address"] != "127.0.0.1" || k["port"] != float64(pixelPort) {
+		t.Fatalf("desktop-1 sees intercom-1 as %v", k)
+	}
+	// intercom-1 hears of desktop-1 by itself.
+	for {
+		m := pixel.control()
+		if m["type"] == "kiosks" {
+			if l := m["kiosks"].([]any); len(l) == 1 && l[0].(map[string]any)["id"] == "desktop-1" {
+				break
+			}
+		}
+	}
+
+	// desktop-1 opens a stream to intercom-1's port; intercom-1 gets it as a kiosk's connection.
+	desktop.send(tOpen, 1, net.JoinHostPort("127.0.0.1", strconv.Itoa(pixelPort)))
+	kind, sid, from := pixel.frame()
+	if kind != tOpen || sid%2 != 0 || from != "127.0.0.1" {
+		t.Fatalf("intercom-1 got frame %d, stream %d, from %q", kind, sid, from)
+	}
+	pixel.send(tOpened, sid, "")
+	if kind, id, _ := desktop.frame(); kind != tOpened || id != 1 {
+		t.Fatalf("desktop-1 got frame %d for stream %d", kind, id)
+	}
+	desktop.send(tData, 1, "GET /api/intercom/identity")
+	got := ""
+	for got != "GET /api/intercom/identity" {
+		kind, id, b := pixel.frame()
+		if kind != tData || id != sid {
+			t.Fatalf("intercom-1 got frame %d for stream %d", kind, id)
+		}
+		got += b
+	}
+
+	// The gateway's own address on another port, or on the intercom's own port, stays closed.
+	desktopPort := int(w2["port"].(float64))
+	for i, port := range []int{8123, 22, desktopPort} {
+		id := uint32(3 + 2*i)
+		desktop.send(tOpen, id, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		for {
+			kind, sid, why := desktop.frame()
+			if sid != id {
+				continue
+			}
+			if kind != tClose || why != "not a kiosk" {
+				t.Fatalf("port %d: frame %d, %q", port, kind, why)
+			}
+			break
+		}
 	}
 }
 
