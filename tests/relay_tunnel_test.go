@@ -268,9 +268,10 @@ func TestRelayIncoming(t *testing.T) {
 	if _, err := kiosk.Write([]byte("GET /api/intercom/identity")); err != nil {
 		t.Fatal(err)
 	}
+	// The open names the kiosk's address, for the intercom to answer it by itself.
 	kind, id, payload := p.frame()
-	if kind != tOpen || id%2 != 0 || payload != "" {
-		t.Fatalf("want an open for an even stream, got frame %d, stream %d, %q", kind, id, payload)
+	if kind != tOpen || id%2 != 0 || payload != "127.0.0.1" {
+		t.Fatalf("want an open from 127.0.0.1 for an even stream, got frame %d, stream %d, %q", kind, id, payload)
 	}
 	p.send(tOpened, id, "")
 	got := ""

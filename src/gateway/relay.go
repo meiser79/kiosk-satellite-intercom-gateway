@@ -32,8 +32,9 @@ import (
 //
 // The intercom numbers its streams odd. Even ids are the gateway's, for
 // connections from a kiosk to the intercom's port P (relaymdns.go): an open
-// with no payload asks the intercom to connect to its own server and answer
-// opened, or close when it cannot.
+// from the gateway asks the intercom to connect to its own server and answer
+// opened, or close when it cannot; its payload is the IP address the
+// connection comes from.
 //
 // The first message must be the intercom's hello, signed with the intercom
 // key: {"type":"hello","id","name","version","tls","token"}, the token
@@ -519,7 +520,13 @@ func (t *tunnel) accept() {
 		s := &stream{in: make(chan []byte, 64), done: make(chan struct{}), opened: make(chan struct{}), conn: c}
 		t.streams[id] = s
 		t.mu.Unlock()
-		if t.send(frameOpen, id, nil) != nil {
+		// Who connects goes along, so the intercom can answer each kiosk for
+		// itself, e.g. with quiet hours that let some through.
+		from := ""
+		if a, ok := c.RemoteAddr().(*net.TCPAddr); ok {
+			from = a.IP.String()
+		}
+		if t.send(frameOpen, id, []byte(from)) != nil {
 			t.drop(id, s, "")
 			return
 		}
