@@ -163,6 +163,61 @@ func uriUser(uri string) string {
 	return ""
 }
 
+// uriNumber is who a URI names: the user of a sip: URI, the number of a tel:
+// URI (RFC 3966) without its parameters and visual separators.
+func uriNumber(uri string) string {
+	var n string
+	if t, ok := strings.CutPrefix(strings.ToLower(uri), "tel:"); ok {
+		n = uri[len(uri)-len(t):]
+		if i := strings.IndexByte(n, ';'); i >= 0 {
+			n = n[:i]
+		}
+		n = strings.Map(func(r rune) rune {
+			if strings.ContainsRune("-.()", r) {
+				return -1
+			}
+			return r
+		}, n)
+	} else {
+		n = uriUser(uri)
+		if i := strings.IndexByte(n, ';'); i >= 0 {
+			n = n[:i]
+		}
+	}
+	if u, err := url.PathUnescape(n); err == nil {
+		n = u
+	}
+	return n
+}
+
+// headerValues splits a header's comma-separated values, not at commas in a
+// quoted display name or inside <>.
+func headerValues(h string) []string {
+	var out []string
+	quoted, angle, start := false, false, 0
+	for i := 0; i < len(h); i++ {
+		switch c := h[i]; {
+		case c == '\\' && quoted:
+			i++
+		case c == '"':
+			quoted = !quoted
+		case c == '<' && !quoted:
+			angle = true
+		case c == '>' && !quoted:
+			angle = false
+		case c == ',' && !quoted && !angle:
+			if v := strings.TrimSpace(h[start:i]); v != "" {
+				out = append(out, v)
+			}
+			start = i + 1
+		}
+	}
+	if v := strings.TrimSpace(h[start:]); v != "" {
+		out = append(out, v)
+	}
+	return out
+}
+
 func uriHostPort(uri string) string {
 	uri = strings.TrimPrefix(strings.TrimPrefix(uri, "sips:"), "sip:")
 	if i := strings.IndexByte(uri, '@'); i >= 0 {
@@ -347,15 +402,14 @@ func displayName(v string) string {
 // or just the number or the name. P-Asserted-Identity wins over From, as a
 // PBX puts the verified caller id there on trunk calls.
 func CallerLabel(from, pai string) string {
-	v := from
-	if p := strings.TrimSpace(strings.Split(pai, ",")[0]); p != "" {
-		v = p
+	// P-Asserted-Identity may hold a sip: and a tel: URI; the first that names
+	// someone wins, else From.
+	name, num := "", ""
+	for _, v := range append(headerValues(pai), from) {
+		if name, num = displayName(v), uriNumber(angleURI(v)); name != "" || num != "" {
+			break
+		}
 	}
-	num := uriUser(angleURI(v))
-	if u, err := url.PathUnescape(num); err == nil {
-		num = u
-	}
-	name := displayName(v)
 	var out string
 	switch {
 	case name != "" && num != "" && name != num:

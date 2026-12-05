@@ -70,6 +70,8 @@ max_contacts=1
 ```
 In another SIP PBX: create an extension, codecs g722, ulaw and alaw, *Direct Media* off.
 
+The gateway takes media only from the address in Asterisk's SDP (with `direct_media=no`, Asterisk's own), the port from the first packet from there.
+
 ## Tests
 ```
 go test -race ./tests/

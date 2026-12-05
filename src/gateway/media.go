@@ -29,8 +29,10 @@ type rtpSession struct {
 
 	mu     sync.Mutex
 	remote *net.UDPAddr
-	latch  bool
-	txq    []int16 // 16 kHz, from the kiosk
+	// offered is the address from the SDP; media is taken only from its IP.
+	offered *net.UDPAddr
+	latch   bool
+	txq     []int16 // 16 kHz, from the kiosk
 
 	ssrc uint32
 	seq  uint16
@@ -64,9 +66,12 @@ func newRTPSession(ip string, minPort, maxPort int) (*rtpSession, error) {
 
 func (r *rtpSession) Port() int { return r.conn.LocalAddr().(*net.UDPAddr).Port }
 
+// SetRemote sets where media goes, from an SDP. Media is taken only from that
+// IP address; the port follows the first packet from it (symmetric RTP), so a
+// PBX that sends from another port still works. A new SDP latches anew.
 func (r *rtpSession) SetRemote(a *net.UDPAddr, pt uint8) {
 	r.mu.Lock()
-	r.remote, r.pt = a, pt
+	r.remote, r.offered, r.pt, r.latch = a, a, pt, false
 	r.mu.Unlock()
 }
 
@@ -93,6 +98,7 @@ func (r *rtpSession) rxLoop() {
 	var (
 		have     bool
 		expected uint16
+		ssrc     uint32
 		up       audio.Upsampler
 		dec      *audio.G722Decoder
 		decPT    uint8
@@ -110,12 +116,16 @@ func (r *rtpSession) rxLoop() {
 		}
 		r.mu.Lock()
 		pt := r.pt
-		if !r.latch {
+		from := r.offered != nil && r.offered.IP.Equal(src.IP)
+		if from && !r.latch {
 			// Symmetric RTP: answer where the media really comes from.
 			r.latch = true
 			r.remote = src
 		}
 		r.mu.Unlock()
+		if !from {
+			continue // not from the address in the SDP
+		}
 		if pkt[1]&0x7F != pt {
 			continue // DTMF, comfort noise...
 		}
@@ -134,11 +144,19 @@ func (r *rtpSession) rxLoop() {
 			continue
 		}
 		seq := binary.BigEndian.Uint16(pkt[2:])
+		pktSSRC := binary.BigEndian.Uint32(pkt[8:])
+		if have && pktSSRC != ssrc {
+			// Another source, e.g. after a transfer or a re-INVITE: its numbers
+			// start anywhere, and the decoders start over.
+			have, dec, up = false, nil, audio.Upsampler{}
+		}
 		if have {
 			d := int16(seq - expected)
-			if d < 0 {
+			if d < 0 && d > -100 {
 				continue // late or duplicate
 			}
+			// Far behind means the numbering jumped, not that the packet is
+			// late: it is played and counted on from, or the call stays mute.
 			if d > 0 && d <= 10 {
 				// Lost packets become silence, at the rate they would have had.
 				for i := 0; i < int(d)*160; i++ {
@@ -150,7 +168,7 @@ func (r *rtpSession) rxLoop() {
 				}
 			}
 		}
-		have = true
+		have, ssrc = true, pktSSRC
 		expected = seq + 1
 		if wideband(pt) {
 			if dec == nil || decPT != pt {

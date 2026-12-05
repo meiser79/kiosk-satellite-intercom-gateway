@@ -17,10 +17,13 @@ import (
 
 // fakeKiosk speaks Kiosk Satellite's side of the intercom wire.
 type fakeKiosk struct {
-	t       *testing.T
-	srv     *httptest.Server
-	key     string
-	mode    string // answer | decline | dnd
+	t   *testing.T
+	srv *httptest.Server
+	key string
+	// answer | decline | dnd | ring (rings, nobody answers) | slow (like ring,
+	// but takes 2 s to say so) | hangup (answers, then hangs up by signal and
+	// leaves its audio socket open, as a hanging link would)
+	mode    string
 	chk     tokenChecker
 	calls   chan string // kind of each call received
 	names   chan string // caller name shown for each call
@@ -56,7 +59,13 @@ func newFakeKiosk(t *testing.T, key, mode string) *fakeKiosk {
 			}
 			k.calls <- b.Kind
 			k.names <- fmt.Sprint(b.From["name"])
+			if mode == "slow" {
+				time.Sleep(2 * time.Second)
+			}
 			json.NewEncoder(w).Encode(map[string]string{"status": "ringing"})
+			if mode == "ring" || mode == "slow" {
+				return
+			}
 			back := fmt.Sprintf("http://%v:%v/api/intercom/call/%s", b.From["address"], b.From["port"], b.Call)
 			go k.callBack(back, b.Call)
 		case strings.HasPrefix(r.URL.Path, "/api/intercom/call/"): // cancel / hangup from the gateway
@@ -95,11 +104,19 @@ func (k *fakeKiosk) callBack(url, call string) {
 	if k.mode == "decline" {
 		action = "decline"
 	}
+	k.signal(url, call, action)
+	if k.mode == "hangup" {
+		time.Sleep(600 * time.Millisecond)
+		k.signal(url, call, "hangup")
+	}
+}
+
+func (k *fakeKiosk) signal(url, call, action string) {
 	req, _ := http.NewRequest(http.MethodPost, url, strings.NewReader(`{"action":"`+action+`"}`))
 	req.Header.Set("Authorization", "Bearer "+makeToken(k.key, call, "kiosk-"+k.mode))
 	resp, err := http.DefaultClient.Do(req)
 	if (err != nil || resp.StatusCode != 200) && !k.closed.Load() {
-		k.t.Errorf("kiosk callback: %v %v", err, resp)
+		k.t.Errorf("kiosk %s: %v %v", action, err, resp)
 	}
 }
 
