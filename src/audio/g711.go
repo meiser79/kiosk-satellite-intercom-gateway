@@ -1,4 +1,4 @@
-// Package audio holds the sample-level pieces of the gateway: G.711
+// Package audio holds the sample-level pieces of the gateway: G.722, G.711
 // companding and the 8 kHz <-> 16 kHz conversion.
 package audio
 

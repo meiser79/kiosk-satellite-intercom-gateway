@@ -5,7 +5,7 @@ Project page: <https://github.com/meiser79/kiosk-satellite-intercom-gateway>
 Gateway **SIP → Kiosk Satellite Intercom**. An Asterisk account becomes an extension; when someone calls it, one or more kiosks ring. Whoever answers first talks to the caller.
 
 ```
-Asterisk ── SIP/RTP (G.711) ──▶ Gateway ── HTTP + WebSocket (PCM16 16 kHz) ──▶ Kiosk(s)
+Asterisk ── SIP/RTP (G.722 or G.711) ──▶ Gateway ── HTTP + WebSocket (PCM16 16 kHz) ──▶ Kiosk(s)
 ```
 
 ## Features
@@ -19,13 +19,19 @@ Asterisk ── SIP/RTP (G.711) ──▶ Gateway ── HTTP + WebSocket (PCM16
 - A Home Assistant app: the page opens through ingress, only HA administrators can change the settings, the configuration lives in `app_config`.
 
 ## Not included
-Kiosk → SIP (outgoing calls from a kiosk), SRTP/TLS on the SIP side, G.722/Opus, video, music on hold. SIP runs over UDP; codecs are PCMU/PCMA.
+- Calls from a kiosk to SIP (outgoing calls)
+- SIP over TCP or TLS
+- SRTP
+- IPv6 on the SIP side
+- Codecs other than G.722, PCMU and PCMA, e.g. Opus or G.729
+- DTMF
+- Video
 
 ## Layout
 ```
 src/main.go          daemon entry point: listeners, wiring
 src/gateway/         configuration store, SIP user agent, intercom client, call logic, mDNS discovery, web UI
-src/audio/           G.711 and 8 kHz <-> 16 kHz conversion
+src/audio/           G.722, G.711 and 8 kHz <-> 16 kHz conversion
 tests/               black-box tests: fake PBX and fake kiosk, fake intercom for the relay, protocol vectors
 docs/Relay.md        how the relay for intercoms away from home works
 DOCS.md              user guide, shown in Home Assistant
@@ -46,7 +52,7 @@ A normal extension, for example:
 type=endpoint
 context=from-internal
 disallow=all
-allow=ulaw,alaw
+allow=g722,ulaw,alaw
 direct_media=no
 rtp_symmetric=yes
 force_rport=yes
@@ -62,13 +68,13 @@ password=SECRET
 type=aor
 max_contacts=1
 ```
-In another SIP PBX: create an extension, codecs ulaw/alaw, *Direct Media* off.
+In another SIP PBX: create an extension, codecs g722, ulaw and alaw, *Direct Media* off.
 
 ## Tests
 ```
 go test -race ./tests/
 ```
-The tests start a simulated PBX (REGISTER with digest, INVITE, RTP, BYE) and simulated kiosks (answer, decline, do not disturb, wrong key) and check the full audio path in both directions. The fake PBX and fake kiosk bring their own SIP, digest and token code, so they do not share bugs with the gateway. `tests/token_test.go` pins the token format with a vector computed in Python. The relay tests connect a fake intercom to the tunnel and check streams both ways, the allowed targets, the port range and the intercoms' mDNS announcements.
+The tests start a simulated PBX (REGISTER with digest, INVITE, RTP, BYE) and simulated kiosks (answer, decline, do not disturb, wrong key) and check the full audio path in both directions. The fake PBX and fake kiosk bring their own SIP, digest and token code, so they do not share bugs with the gateway. `tests/token_test.go` pins the token format with a vector computed in Python; `tests/testdata/` holds G.722 vectors made with ffmpeg, which the codec matches bit for bit both ways. The relay tests connect a fake intercom to the tunnel and check streams both ways, the allowed targets, the port range and the intercoms' mDNS announcements.
 
 ## Protocol
 The gateway reimplements Kiosk Satellite's intercom protocol (it does not copy its code): HMAC-SHA256 token (`"intercom:"+KEY`, 60 s, single use), `GET /api/intercom/identity`, `POST /api/intercom/call`, signals `POST /api/intercom/call/<id>`, audio over WebSocket in 80 ms PCM16 frames. The key is a signing secret, not an encryption key; encryption is the kiosks' TLS setting (neither side checks certificates).

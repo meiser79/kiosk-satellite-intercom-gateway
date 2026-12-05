@@ -32,6 +32,9 @@ type fakePBX struct {
 	optChal atomic.Int32 // OPTIONS challenged with 401
 	optNC   int64        // last nonce count of an OPTIONS, only touched by run
 	fromHdr string
+	// media is the m= line's formats and their rtpmaps; G.711 µ-law unless a
+	// test offers more.
+	media string
 }
 
 func newFakePBX(t *testing.T) *fakePBX {
@@ -45,7 +48,8 @@ func newFakePBX(t *testing.T) *fakePBX {
 		t.Fatal(err)
 	}
 	p := &fakePBX{t: t, conn: c, rtp: r, in: make(chan *msg, 32), regd: make(chan struct{}, 4),
-		fromHdr: "<sip:caller@pbx>;tag=pbxtag"}
+		fromHdr: "<sip:caller@pbx>;tag=pbxtag",
+		media:   "0 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000"}
 	t.Cleanup(func() { c.Close(); r.Close() })
 	go p.run()
 	return p
@@ -119,7 +123,7 @@ func (p *fakePBX) send(method, call string, cseq int, toTag string, body []byte,
 }
 
 func (p *fakePBX) invite(call string) {
-	sdp := fmt.Sprintf("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio %d RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\n", p.rtpPort())
+	sdp := fmt.Sprintf("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio %d RTP/AVP %s\r\n", p.rtpPort(), p.media)
 	p.send("INVITE", call, 1, "", []byte(sdp))
 }
 
