@@ -272,7 +272,7 @@ func (t *tunnel) askAlive() {
 	case <-t.pong: // an answer to no question of this one
 	default:
 	}
-	if err := t.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(relayWriteWait)); err == nil {
+	if c := t.current(); c != nil && c.WriteControl(websocket.PingMessage, nil, time.Now().Add(relayWriteWait)) == nil {
 		select {
 		case <-t.pong:
 			log.Printf("relay: intercom %q announced itself on the home network but answers through its tunnel, keeping it", t.name)

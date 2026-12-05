@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
@@ -30,6 +31,8 @@ import (
 //	opened  gateway → intercom: the connection is up
 //	data    both ways: bytes of the connection
 //	close   both ways: the connection is gone; the payload may give a reason
+//	ack     both ways: how many bytes of the stream's data arrived so far,
+//	        8 bytes, big endian
 //
 // The intercom numbers its streams odd. Even ids are the gateway's, for
 // connections from a kiosk to the intercom's port P (relaymdns.go): an open
@@ -44,12 +47,18 @@ import (
 // "kiosks"}, port being P, 0 when none was free, and sends
 // {"type":"kiosks","kiosks"} when the list changes. The intercom's keepalive,
 // {"type":"ping"}, is answered with {"type":"pong"}.
+//
+// A tunnel is resumed (relayresume.go): the welcome carries a "session"; a
+// tunnel that breaks is kept for relayResume, and a hello with
+// "resume":"<session>" and "got":{"<stream id>":bytes} takes it over,
+// answered by a welcome with "resumed":true and the gateway's own got.
 
 const (
 	frameOpen   = 1
 	frameData   = 2
 	frameClose  = 3
 	frameOpened = 4
+	frameAck    = 5
 
 	relayCallID     = "relay"
 	relayHelloWait  = 10 * time.Second
@@ -75,6 +84,16 @@ const (
 	// relayQueue is how many of the intercom's bytes may wait for one kiosk.
 	relayQueue    = 4 << 20
 	relayQueueLen = 4096 // and how many messages
+	// relayResume is how long a broken tunnel keeps its port, its
+	// announcement and its streams for the intercom to come back.
+	relayResume = 30 * time.Second
+	// relayAckEvery is after how many bytes of a stream an ack goes out at
+	// the latest; relayAckTick sends one for what came since.
+	relayAckEvery = 64 << 10
+	relayAckTick  = time.Second
+	// relayRetain is how many sent bytes not yet acknowledged a tunnel keeps
+	// for resending; a stream that needs more is closed.
+	relayRetain = 8 << 20
 
 	RelayPortMin  = 2330 // the default range for the intercoms' ports
 	RelayPortMax  = 2349
@@ -126,6 +145,7 @@ type Relay struct {
 	selfPorts map[int]bool  // the gateway's own intercom ports, which an intercom answers a call at
 	idle      time.Duration // how long a tunnel may be silent; relayIdle unless a test sets it
 	ask       time.Duration // how long an intercom has to answer a ping; relayAsk unless a test sets it
+	resume    time.Duration // how long a broken tunnel waits; relayResume unless a test sets it
 	dialWait  time.Duration // how long connecting to a kiosk may take; relayDialWait unless a test sets it
 
 	targets targets // the kiosks' call ports and the host's own addresses (relaytarget.go)
@@ -361,14 +381,23 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	t := &tunnel{relay: r, conn: conn, user: req.Header.Get("X-Remote-User-Name"), addr: addr,
 		streams: map[uint32]*stream{}, since: time.Now(), finished: make(chan struct{}),
-		kick: make(chan struct{}, 1), pong: make(chan struct{}, 1)}
+		kick: make(chan struct{}, 1), pong: make(chan struct{}, 1), stop: make(chan struct{}),
+		wake: make(chan struct{}, 1)}
 	defer close(t.finished)
-	if err := t.hello(); err != nil {
+	h, err := t.hello()
+	if err != nil {
 		log.Printf("relay: tunnel from %s refused: %v", addr, err)
 		_ = t.sendJSON(map[string]string{"type": "error", "message": err.Error()})
 		conn.Close()
 		return
 	}
+	if h.Resume != "" {
+		if old := r.resumable(t.id, h.Resume); old != nil && old.offer(&resumeReq{conn: conn, got: h.got(), addr: addr}) {
+			return // the old tunnel goes on with this connection
+		}
+		log.Printf("relay: intercom %q asked to resume a tunnel that is gone, opening a new one", h.Name)
+	}
+	t.session = newSession()
 	r.add(t)
 	ln, port := r.listen(t.id)
 	t.mu.Lock()
@@ -380,6 +409,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	log.Printf("relay: intercom %q (%s) connected for HA user %q from %s, port %d", t.name, t.id, t.user, addr, t.port)
 	r.kickOthers(t)
 	t.run()
+	t.over()
 	r.remove(t)
 	r.kickOthers(t)
 	if t.ln != nil {
@@ -387,7 +417,6 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.release(t.port)
 		r.announce(t, 0)
 	}
-	conn.Close()
 	log.Printf("relay: intercom %q disconnected after %s: %s", t.name, time.Since(t.since).Round(time.Second), t.reason())
 }
 
@@ -395,8 +424,10 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 type tunnel struct {
 	relay             *Relay
-	conn              *websocket.Conn
-	wmu               sync.Mutex // one writer at a time
+	wmu               sync.Mutex      // one writer at a time; guards conn, the streams' kept bytes and retained
+	conn              *websocket.Conn // the intercom's connection, nil while the tunnel waits for it
+	retained          int64           // sent bytes kept for resending, all streams
+	session           string          // the secret to resume the tunnel with
 	id, name, version string
 	tls               bool
 	user, addr        string
@@ -405,6 +436,11 @@ type tunnel struct {
 	kick              chan struct{} // another intercom came or went: its list changed
 	home              atomic.Bool   // the intercom announced itself on the home network
 	pong              chan struct{} // the intercom answered the gateway's ping
+	ending            atomic.Bool   // the gateway ends the tunnel on purpose: no waiting
+	stop              chan struct{} // closed by end
+	stopOnce          sync.Once
+	wake              chan struct{} // a new connection was offered
+	waiting           atomic.Bool   // the tunnel broke and waits for the intercom
 
 	mu      sync.Mutex
 	ln      net.Listener // port P, nil when none was free; set after the tunnel is listed
@@ -412,12 +448,30 @@ type tunnel struct {
 	streams map[uint32]*stream
 	lastID  uint32 // the last even id the gateway gave out
 	why     string // why the tunnel ended, for the log
+	next    *resumeReq
+	done    bool // run is over, nothing more is taken over
 }
 
-// end closes the tunnel from the gateway's side and notes why.
+// end closes the tunnel from the gateway's side and notes why; it does not
+// wait for the intercom to come back.
 func (t *tunnel) end(why string) {
+	t.ending.Store(true)
 	t.setReason(why)
-	t.conn.Close()
+	t.stopOnce.Do(func() { close(t.stop) })
+	if c := t.current(); c != nil {
+		// A close the intercom sees, so it does not take the end for a break
+		// and try to resume; it connects anew.
+		msg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, truncate(t.reason(), 120))
+		_ = c.WriteControl(websocket.CloseMessage, msg, time.Now().Add(time.Second))
+		c.Close()
+	}
+}
+
+// current is the intercom's connection, nil while the tunnel waits for it.
+func (t *tunnel) current() *websocket.Conn {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	return t.conn
 }
 
 // setReason notes why the tunnel ended; the first reason stands.
@@ -488,45 +542,68 @@ type stream struct {
 	mu     sync.Mutex
 	conn   net.Conn
 	closed bool
+
+	got     atomic.Uint64 // bytes of the intercom's data that arrived
+	ackSent atomic.Uint64 // what the last ack to the intercom said
+	// Under the tunnel's wmu: the data sent to the intercom and not yet
+	// acknowledged, starting at byte keepFrom of the stream.
+	keep     [][]byte
+	keepFrom uint64
 }
 
-func (t *tunnel) hello() error {
+// helloMsg is the intercom's first message.
+type helloMsg struct {
+	Type    string            `json:"type"`
+	ID      string            `json:"id"`
+	Name    string            `json:"name"`
+	Version string            `json:"version"`
+	TLS     bool              `json:"tls"`
+	Token   string            `json:"token"`
+	Resume  string            `json:"resume"` // the session to resume, empty for a new tunnel
+	Got     map[string]uint64 `json:"got"`    // per stream id, the bytes that arrived
+}
+
+// got is the hello's got by stream id; ids that are no number are left out.
+func (h *helloMsg) got() map[uint32]uint64 {
+	out := make(map[uint32]uint64, len(h.Got))
+	for k, v := range h.Got {
+		if id, err := strconv.ParseUint(k, 10, 32); err == nil {
+			out[uint32(id)] = v
+		}
+	}
+	return out
+}
+
+func (t *tunnel) hello() (*helloMsg, error) {
 	_ = t.conn.SetReadDeadline(time.Now().Add(relayHelloWait))
 	kind, msg, err := t.conn.ReadMessage()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	_ = t.conn.SetReadDeadline(time.Time{})
-	var h struct {
-		Type    string `json:"type"`
-		ID      string `json:"id"`
-		Name    string `json:"name"`
-		Version string `json:"version"`
-		TLS     bool   `json:"tls"`
-		Token   string `json:"token"`
-	}
+	var h helloMsg
 	if kind != websocket.TextMessage || json.Unmarshal(msg, &h) != nil || h.Type != "hello" {
-		return errors.New("expected a hello")
+		return nil, errors.New("expected a hello")
 	}
 	if !intercomID.MatchString(h.ID) {
-		return errors.New("invalid intercom id")
+		return nil, errors.New("invalid intercom id")
 	}
 	from, ok := t.relay.ver.VerifyFrom(t.relay.store.Get().IntercomKey, h.Token, relayCallID)
 	if !ok {
-		return errors.New("wrong intercom key")
+		return nil, errors.New("wrong intercom key")
 	}
 	// The token names the intercom; another intercom's id would push its tunnel out.
 	if from != h.ID {
-		return errors.New("the token is for another intercom")
+		return nil, errors.New("the token is for another intercom")
 	}
 	t.id, t.name, t.version, t.tls = h.ID, h.Name, h.Version, h.TLS
-	return nil
+	return &h, nil
 }
 
 func (t *tunnel) run() {
 	kiosks := t.relay.kiosksFor(t.id)
 	if err := t.sendJSON(map[string]any{"type": "welcome", "gateway": t.relay.store.Get().GatewayID,
-		"version": Version, "port": t.port, "kiosks": kiosks}); err != nil {
+		"version": Version, "port": t.port, "kiosks": kiosks, "session": t.session}); err != nil {
 		t.setReason("could not send the welcome: " + err.Error())
 		return
 	}
@@ -534,6 +611,7 @@ func (t *tunnel) run() {
 	defer t.closeAll()
 	defer close(done)
 	go t.watchKiosks(done, kiosks)
+	go t.ackLoop(done)
 	if t.ln != nil {
 		go t.accept()
 		go func() { // announced twice, a second apart, as mDNS asks for a new name
@@ -545,16 +623,26 @@ func (t *tunnel) run() {
 			}
 		}()
 	}
+	conn := t.current()
+	for conn != nil {
+		err := t.serve(conn)
+		conn = t.lost(conn, err)
+	}
+}
+
+// serve reads one connection of the intercom until it fails.
+func (t *tunnel) serve(conn *websocket.Conn) error {
+	conn.SetReadLimit(relayMaxMessage)
 	// An intercom that vanished from the mobile network without a close would keep
 	// its port and its announcement for good: whatever it sends, its keepalive
 	// and WebSocket pings too, keeps the tunnel, silence beyond relayIdle ends it.
 	// HA's ingress proxies pass pings on (autoping off, PING forwarded).
 	idle := t.relay.idleTime()
-	alive := func() { _ = t.conn.SetReadDeadline(time.Now().Add(idle)) }
+	alive := func() { _ = conn.SetReadDeadline(time.Now().Add(idle)) }
 	alive()
-	t.conn.SetPingHandler(func(data string) error {
+	conn.SetPingHandler(func(data string) error {
 		alive()
-		err := t.conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(relayWriteWait))
+		err := conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(relayWriteWait))
 		if err != nil && !errors.Is(err, websocket.ErrCloseSent) {
 			var ne net.Error
 			if !errors.As(err, &ne) || !ne.Timeout() {
@@ -563,7 +651,7 @@ func (t *tunnel) run() {
 		}
 		return nil
 	})
-	t.conn.SetPongHandler(func(string) error {
+	conn.SetPongHandler(func(string) error {
 		alive()
 		select {
 		case t.pong <- struct{}{}:
@@ -572,10 +660,9 @@ func (t *tunnel) run() {
 		return nil
 	})
 	for {
-		kind, msg, err := t.conn.ReadMessage()
+		kind, msg, err := conn.ReadMessage()
 		if err != nil {
-			t.setReason(readError(err))
-			return
+			return err
 		}
 		alive()
 		if kind != websocket.BinaryMessage {
@@ -588,8 +675,8 @@ func (t *tunnel) run() {
 			continue
 		}
 		if len(msg) < 5 {
-			t.setReason("the intercom sent a short frame")
-			return
+			t.ending.Store(true)
+			return errors.New("the intercom sent a short frame")
 		}
 		id, payload := binary.BigEndian.Uint32(msg[1:5]), msg[5:]
 		switch msg[0] {
@@ -601,6 +688,10 @@ func (t *tunnel) run() {
 			t.data(id, nil)
 		case frameOpened:
 			t.opened(id)
+		case frameAck:
+			if len(payload) == 8 {
+				t.acked(id, binary.BigEndian.Uint64(payload))
+			}
 		}
 	}
 }
@@ -622,8 +713,9 @@ func (t *tunnel) watchKiosks(done chan struct{}, last []RelayKiosk) {
 		if string(now) == string(sent) {
 			continue
 		}
+		// While the tunnel waits for the intercom, the list goes with the next look.
 		if t.sendJSON(map[string]any{"type": "kiosks", "kiosks": kiosks}) != nil {
-			return
+			continue
 		}
 		sent = now
 	}
@@ -669,6 +761,11 @@ func (t *tunnel) data(id uint32, b []byte) {
 	if s == nil {
 		return
 	}
+	if b != nil {
+		if n := s.got.Add(uint64(len(b))); n-s.ackSent.Load() >= relayAckEvery {
+			t.ack(id, s)
+		}
+	}
 	if s.pending.Add(int64(len(b))) <= relayQueue {
 		select {
 		case s.in <- b:
@@ -700,6 +797,10 @@ func (t *tunnel) accept() {
 		if err != nil {
 			return
 		}
+		if t.waiting.Load() { // the intercom is not there to take it
+			c.Close()
+			continue
+		}
 		t.mu.Lock()
 		if len(t.streams) >= relayMaxStreams {
 			t.mu.Unlock()
@@ -719,7 +820,7 @@ func (t *tunnel) accept() {
 		}
 		if t.send(frameOpen, id, []byte(from)) != nil {
 			t.drop(id, s, "")
-			return
+			continue
 		}
 		go t.pipe(id, s, c)
 	}
@@ -810,8 +911,15 @@ func (t *tunnel) pipe(id uint32, s *stream, c net.Conn) {
 	buf := make([]byte, relayChunk) // kiosk → intercom
 	for {
 		n, err := c.Read(buf)
-		if n > 0 && t.send(frameData, id, buf[:n]) != nil {
-			break
+		if n > 0 {
+			if e := t.sendData(id, s, buf[:n]); e != nil {
+				if errors.Is(e, errRetain) {
+					log.Printf("relay: intercom %q: stream %d has more unacknowledged data than it may keep, closing it", t.name, id)
+					t.drop(id, s, "too much unacknowledged data")
+					return
+				}
+				break
+			}
 		}
 		if err != nil {
 			break
@@ -850,6 +958,9 @@ func (t *tunnel) drop(id uint32, s *stream, reason string) {
 			delete(t.streams, id)
 		}
 		t.mu.Unlock()
+		t.wmu.Lock()
+		t.retained -= s.trim(^uint64(0))
+		t.wmu.Unlock()
 		_ = t.send(frameClose, id, []byte(reason))
 	})
 }
@@ -873,14 +984,38 @@ func (t *tunnel) send(kind byte, id uint32, payload []byte) error {
 	copy(b[5:], payload)
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
-	_ = t.conn.SetWriteDeadline(time.Now().Add(relayWriteWait))
-	return t.conn.WriteMessage(websocket.BinaryMessage, b)
+	return t.write(websocket.BinaryMessage, b)
 }
 
 func (t *tunnel) sendJSON(v any) error {
 	b, _ := json.Marshal(v)
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
+	return t.write(websocket.TextMessage, b)
+}
+
+// write sends one message on the intercom's connection; the caller holds wmu.
+// A connection that fails is closed, so the read side notices at once and
+// waits for the intercom.
+func (t *tunnel) write(kind int, b []byte) error {
+	if t.conn == nil {
+		return errLost
+	}
 	_ = t.conn.SetWriteDeadline(time.Now().Add(relayWriteWait))
-	return t.conn.WriteMessage(websocket.TextMessage, b)
+	err := t.conn.WriteMessage(kind, b)
+	if err != nil {
+		t.conn.Close()
+	}
+	return err
+}
+
+// truncate cuts s to at most n bytes, at the start of a character.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }

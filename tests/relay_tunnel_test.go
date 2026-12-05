@@ -87,8 +87,9 @@ func relayGatewayRelay(t *testing.T, host string, port, min, max int) (string, *
 
 // fakeIntercom is the app's side of the tunnel.
 type fakeIntercom struct {
-	t *testing.T
-	c *websocket.Conn
+	t    *testing.T
+	c    *websocket.Conn
+	acks bool // frame returns acks too; else it skips them
 }
 
 func dialIntercom(t *testing.T, url, key string) (*fakeIntercom, map[string]any) {
@@ -107,7 +108,7 @@ func dialIntercomAs(t *testing.T, url, key, id string) (*fakeIntercom, map[strin
 	if err := c.WriteJSON(hello); err != nil {
 		t.Fatal(err)
 	}
-	p := &fakeIntercom{t, c}
+	p := &fakeIntercom{t: t, c: c}
 	return p, p.control()
 }
 
@@ -141,15 +142,20 @@ func (p *fakeIntercom) send(kind byte, id uint32, payload string) {
 
 func (p *fakeIntercom) frame() (byte, uint32, string) {
 	p.t.Helper()
-	_ = p.c.SetReadDeadline(time.Now().Add(10 * time.Second))
-	kind, msg, err := p.c.ReadMessage()
-	if err != nil {
-		p.t.Fatal(err)
+	for {
+		_ = p.c.SetReadDeadline(time.Now().Add(10 * time.Second))
+		kind, msg, err := p.c.ReadMessage()
+		if err != nil {
+			p.t.Fatal(err)
+		}
+		if kind != websocket.BinaryMessage || len(msg) < 5 {
+			p.t.Fatalf("want a frame, got %q", msg)
+		}
+		if msg[0] == tAck && !p.acks {
+			continue
+		}
+		return msg[0], binary.BigEndian.Uint32(msg[1:5]), string(msg[5:])
 	}
-	if kind != websocket.BinaryMessage || len(msg) < 5 {
-		p.t.Fatalf("want a frame, got %q", msg)
-	}
-	return msg[0], binary.BigEndian.Uint32(msg[1:5]), string(msg[5:])
 }
 
 // An intercom with the right key gets the kiosk list and a working connection to
@@ -393,9 +399,16 @@ func TestRelayPortRangeChange(t *testing.T) {
 	_ = mgr.Reload(saved)
 	_ = p.c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	for {
-		if _, _, err := p.c.ReadMessage(); err != nil {
-			break // closed by the gateway
+		_, _, err := p.c.ReadMessage()
+		if err == nil {
+			continue
 		}
+		// Closed on purpose, with a close the intercom sees: no resume.
+		var ce *websocket.CloseError
+		if !errors.As(err, &ce) || ce.Code != websocket.CloseNormalClosure || !strings.Contains(ce.Text, "outside the new range") {
+			t.Fatalf("want a normal close naming the range, got %v", err)
+		}
+		break
 	}
 	_, again := dialIntercom(t, url, relayKey)
 	if again["port"] != float64(second) {
@@ -563,7 +576,7 @@ func TestRelayRefusesATokenForAnotherIntercom(t *testing.T) {
 		"version": "test", "token": makeToken(relayKey, "relay", "intercom-1")}); err != nil {
 		t.Fatal(err)
 	}
-	p := &fakeIntercom{t, c}
+	p := &fakeIntercom{t: t, c: c}
 	if m := p.control(); m["type"] != "error" || m["message"] != "the token is for another intercom" {
 		t.Fatalf("answer: %v", m)
 	}
