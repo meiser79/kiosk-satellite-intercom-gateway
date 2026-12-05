@@ -61,7 +61,7 @@ func (m *Manager) SetDiscovery(d *Discovery) {
 	m.mu.Lock()
 	m.disc = d
 	m.mu.Unlock()
-	d.SetRelayHooks(m.relay.OnQuery, m.relay.Announces, m.relay.Relayed)
+	d.SetRelayHooks(m.relay.OnQuery, m.relay.Announces, m.relay.AtHome, m.relay.Relayed)
 	go m.relay.AnnounceLoop()
 }
 

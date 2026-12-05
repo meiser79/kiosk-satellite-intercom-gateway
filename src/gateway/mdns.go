@@ -60,15 +60,19 @@ type Discovery struct {
 
 	onQuery func()                   // someone asked for the service
 	skip    func(string) bool        // ids the gateway announces itself
+	home    func(string)             // an intercom in the tunnel announced itself here
 	relayed func() []DiscoveredKiosk // the intercoms in the relay's tunnel
 }
 
 // SetRelayHooks lets the relay answer queries for the intercoms it stands in
 // for. Its own announcements of them are not taken from the network; the
 // relay lists them itself, at the gateway's address and the intercom's port.
-func (d *Discovery) SetRelayHooks(onQuery func(), skip func(id string) bool, relayed func() []DiscoveredKiosk) {
+// An intercom in the tunnel that announces itself is on the home network: home
+// is told, and the intercom is listed at its own address.
+func (d *Discovery) SetRelayHooks(onQuery func(), skip func(id string) bool, home func(id string),
+	relayed func() []DiscoveredKiosk) {
 	d.mu.Lock()
-	d.onQuery, d.skip, d.relayed = onQuery, skip, relayed
+	d.onQuery, d.skip, d.home, d.relayed = onQuery, skip, home, relayed
 	d.mu.Unlock()
 }
 
@@ -321,8 +325,16 @@ func (d *Discovery) HandlePacket(p []byte, src *net.UDPAddr) {
 	}
 	suffix := "." + mdnsService
 	now := time.Now()
+	var homes []string
+	var home func(string)
+	defer func() { // after the lock is given back
+		for _, id := range homes {
+			home(id)
+		}
+	}()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	home = d.home
 	for inst := range names {
 		s, ok := srv[inst]
 		e, ok2 := txt[inst]
@@ -334,7 +346,14 @@ func (d *Discovery) HandlePacket(p []byte, src *net.UDPAddr) {
 			id = strings.TrimPrefix(strings.TrimSuffix(inst, suffix), "ks-")
 		}
 		if d.skip != nil && d.skip(id) {
-			continue
+			// The gateway's own announcement names its relay host; any other
+			// comes from the intercom itself, which is back on the home network
+			// while its tunnel lingers, e.g. when its close was lost with the
+			// mobile network. Its goodbye, as it leaves, ends nothing.
+			if strings.HasPrefix(s.target, "ks-relay-") || ttls[inst] == 0 || home == nil {
+				continue
+			}
+			homes = append(homes, id)
 		}
 		if ttls[inst] == 0 {
 			delete(d.peers, id)

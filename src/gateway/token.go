@@ -58,38 +58,45 @@ type Verifier struct {
 
 // Verify checks a token for a call id and burns it.
 func (v *Verifier) Verify(key, token, callID string) bool {
+	_, ok := v.VerifyFrom(key, token, callID)
+	return ok
+}
+
+// VerifyFrom is Verify that also returns who the token says it is from.
+func (v *Verifier) VerifyFrom(key, token, callID string) (from string, ok bool) {
 	if key == "" || token == "" {
-		return false
+		return "", false
 	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 {
-		return false
+		return "", false
 	}
 	if subtle.ConstantTimeCompare([]byte(parts[1]), []byte(signData(key, parts[0]))) != 1 {
-		return false
+		return "", false
 	}
 	raw, err := base64.URLEncoding.DecodeString(parts[0])
 	if err != nil {
 		raw, err = base64.RawURLEncoding.DecodeString(parts[0])
 		if err != nil {
-			return false
+			return "", false
 		}
 	}
 	var claims map[string]any
 	if json.Unmarshal(raw, &claims) != nil {
-		return false
+		return "", false
 	}
+	from, _ = claims["from"].(string)
 	if id, _ := claims["intercom"].(string); id != callID {
-		return false
+		return "", false
 	}
 	expF, ok := claims["exp"].(float64)
 	if !ok {
-		return false
+		return "", false
 	}
 	exp := int64(expF)
 	now := time.Now().UnixMilli()
 	if exp <= now {
-		return false
+		return "", false
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -102,8 +109,8 @@ func (v *Verifier) Verify(key, token, callID string) bool {
 		}
 	}
 	if _, dup := v.seen[token]; dup {
-		return false
+		return "", false
 	}
 	v.seen[token] = exp
-	return true
+	return from, true
 }

@@ -3,6 +3,8 @@ package tests
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -59,6 +61,13 @@ func relayGateway(t *testing.T, host string, port int) string {
 
 func relayGatewayPorts(t *testing.T, host string, port, min, max int) string {
 	t.Helper()
+	url, _ := relayGatewayRelay(t, host, port, min, max)
+	return url
+}
+
+// relayGatewayRelay is relayGatewayPorts that also gives the gateway's relay.
+func relayGatewayRelay(t *testing.T, host string, port, min, max int) (string, *gateway.Relay) {
+	t.Helper()
 	store, err := gateway.OpenStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +81,7 @@ func relayGatewayPorts(t *testing.T, host string, port, min, max int) string {
 	mgr.Relay().SetPorts(min, max)
 	srv := httptest.NewServer(gateway.NewUI(store, mgr, &gateway.LogBuffer{}))
 	t.Cleanup(srv.Close)
-	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/relay/tunnel"
+	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/relay/tunnel", mgr.Relay()
 }
 
 // fakeIntercom is the app's side of the tunnel.
@@ -537,5 +546,360 @@ func TestRelayAnswersTheKeepalive(t *testing.T) {
 	}
 	if m := p.control(); m["type"] != "pong" {
 		t.Fatalf("answer to the keepalive: %v", m)
+	}
+}
+
+// A token names the intercom it was made for; another intercom's id is refused, so
+// nobody pushes another intercom's tunnel out with a token of their own.
+func TestRelayRefusesATokenForAnotherIntercom(t *testing.T) {
+	host, port := echoKiosk(t)
+	c, _, err := websocket.DefaultDialer.Dial(relayGateway(t, host, port), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.WriteJSON(map[string]string{"type": "hello", "id": "intercom-2", "name": "Pixel",
+		"version": "test", "token": makeToken(relayKey, "relay", "intercom-1")}); err != nil {
+		t.Fatal(err)
+	}
+	p := &fakeIntercom{t, c}
+	if m := p.control(); m["type"] != "error" || m["message"] != "the token is for another intercom" {
+		t.Fatalf("answer: %v", m)
+	}
+}
+
+// An intercom that vanished without closing its tunnel is given up after a
+// silence, and its port is free again.
+func TestRelayEndsASilentTunnel(t *testing.T) {
+	host, port := echoKiosk(t)
+	url, relay := relayGatewayRelay(t, host, port, 0, 0)
+	relay.SetIdle(300 * time.Millisecond)
+	p, _ := dialIntercom(t, url, relayKey)
+	_ = p.c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, _, err := p.c.ReadMessage(); err == nil {
+		t.Fatal("a silent tunnel stayed open")
+	}
+	for i := 0; i < 50 && len(relay.Intercoms()) > 0; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := len(relay.Intercoms()); n != 0 {
+		t.Fatalf("%d intercoms still listed", n)
+	}
+}
+
+// What an intercom sends keeps its tunnel: its keepalive and WebSocket pings.
+func TestRelayKeepsATunnelThatSpeaks(t *testing.T) {
+	host, port := echoKiosk(t)
+	url, relay := relayGatewayRelay(t, host, port, 0, 0)
+	relay.SetIdle(400 * time.Millisecond)
+	p, _ := dialIntercom(t, url, relayKey)
+	for i := 0; i < 8; i++ {
+		time.Sleep(150 * time.Millisecond)
+		if i%2 == 0 {
+			if err := p.c.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := p.c.WriteJSON(map[string]string{"type": "ping"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.c.WriteJSON(map[string]string{"type": "ping"}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if m := p.control(); m["type"] == "pong" {
+			break
+		}
+	}
+	if n := len(relay.Intercoms()); n != 1 {
+		t.Fatalf("%d intercoms listed", n)
+	}
+}
+
+// A kiosk that does not read what the intercom sends it stalls only its own
+// stream: that stream is closed, and the tunnel goes on.
+func TestRelayClosesAStalledStream(t *testing.T) {
+	host, port := echoKiosk(t)
+	p, welcome := dialIntercom(t, relayGateway(t, host, port), relayKey)
+	intercomPort := int(welcome["port"].(float64))
+	kiosk, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(intercomPort)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kiosk.Close() // it never reads
+	kind, id, _ := p.frame()
+	if kind != tOpen {
+		t.Fatalf("frame %d", kind)
+	}
+	p.send(tOpened, id, "")
+	chunk := strings.Repeat("x", 512<<10)
+	go func() {
+		for i := 0; i < 400; i++ {
+			b := make([]byte, 5+len(chunk))
+			b[0] = tData
+			binary.BigEndian.PutUint32(b[1:5], id)
+			copy(b[5:], chunk)
+			if p.c.WriteMessage(websocket.BinaryMessage, b) != nil {
+				return
+			}
+		}
+	}()
+	for {
+		k, sid, why := p.frame()
+		if k == tClose && sid == id {
+			if why != "the kiosk does not keep up" {
+				t.Fatalf("closed for %q", why)
+			}
+			break
+		}
+	}
+}
+
+// The status and the port range's reload read an intercom's port while its
+// tunnel comes up; go test -race finds it if they do not take the lock.
+func TestRelayPortWhileConnecting(t *testing.T) {
+	host, port := echoKiosk(t)
+	url, relay := relayGatewayRelay(t, host, port, 0, 0)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				relay.Intercoms()
+				relay.Relayed()
+			}
+		}
+	}()
+	for i := 0; i < 5; i++ {
+		p, _ := dialIntercomAs(t, url, relayKey, fmt.Sprintf("intercom-%d", i))
+		p.c.Close()
+	}
+	close(stop)
+	<-done
+}
+
+// An intercom that a bridge rings is in the bridge with the address it had at
+// home. In the tunnel it does not get itself as a kiosk at that address.
+func TestRelayLeavesTheBridgesIntercomOut(t *testing.T) {
+	host, port := echoKiosk(t)
+	store, err := gateway.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(gateway.Config{IntercomKey: relayKey, SIP: gateway.SIPConfig{Server: "pbx", RTPMin: 10000, RTPMax: 10100},
+		Bridges: []gateway.Bridge{{Name: "Haus", Enabled: true, User: "200", Kiosks: []gateway.Kiosk{
+			{Name: "Flur", Host: host, Port: port},
+			{ID: "intercom-1", Name: "Pixel", Host: "192.168.1.77", Port: 2324},
+		}}}}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := gateway.NewManager(store, 0, 0)
+	srv := httptest.NewServer(gateway.NewUI(store, mgr, &gateway.LogBuffer{}))
+	t.Cleanup(srv.Close)
+	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/relay/tunnel"
+
+	_, welcome := dialIntercomAs(t, url, relayKey, "intercom-1")
+	for _, k := range welcome["kiosks"].([]any) {
+		if k.(map[string]any)["address"] == "192.168.1.77" {
+			t.Fatalf("the intercom got itself: %v", welcome["kiosks"])
+		}
+	}
+	// Nor does another intercom see it there: it is not at home.
+	_, other := dialIntercomAs(t, url, relayKey, "intercom-2")
+	if n := len(other["kiosks"].([]any)); n != 1 {
+		t.Fatalf("intercom-2 sees %d kiosks: %v", n, other["kiosks"])
+	}
+}
+
+// A kiosk that reads nothing holds up its own stream only: the tunnel goes
+// on reading, so another stream answers at once, while the stalled one is
+// closed when too much waits for its kiosk, not after the tunnel stood still.
+func TestRelayStalledStreamLeavesOthersAlone(t *testing.T) {
+	host, port := echoKiosk(t)
+	p, welcome := dialIntercom(t, relayGateway(t, host, port), relayKey)
+	intercomPort := int(welcome["port"].(float64))
+	kiosk, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(intercomPort)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kiosk.Close() // it never reads
+	_ = kiosk.(*net.TCPConn).SetReadBuffer(4096)
+	kind, stalled, _ := p.frame()
+	if kind != tOpen {
+		t.Fatalf("frame %d", kind)
+	}
+	p.send(tOpened, stalled, "")
+
+	start := time.Now()
+	// More than the socket's buffers and the bytes allowed to wait take.
+	chunk := strings.Repeat("x", 64<<10)
+	for i := 0; i < 200; i++ {
+		p.send(tData, stalled, chunk)
+	}
+	p.send(tOpen, 1, net.JoinHostPort(host, strconv.Itoa(port)))
+	p.send(tData, 1, "hello")
+	got, closed := "", false
+	for got != "hello" {
+		k, id, b := p.frame()
+		switch {
+		case k == tOpened && id == 1:
+		case k == tData && id == 1:
+			got += b
+		case k == tClose && id == stalled:
+			if b != "the kiosk does not keep up" {
+				t.Fatalf("stalled stream closed for %q", b)
+			}
+			closed = true
+		default:
+			t.Fatalf("frame %d for stream %d", k, id)
+		}
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("the tunnel stood still for %v", d)
+	}
+	if !closed {
+		t.Fatal("the stalled stream is still open with 12 MB for its kiosk")
+	}
+}
+
+// A kiosk that takes nothing for relayStall loses its stream even when less
+// than the bytes allowed to wait are on their way to it.
+func TestRelayClosesAStreamItsKioskDoesNotRead(t *testing.T) {
+	host, port := echoKiosk(t)
+	p, welcome := dialIntercom(t, relayGateway(t, host, port), relayKey)
+	intercomPort := int(welcome["port"].(float64))
+	kiosk, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(intercomPort)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kiosk.Close() // it never reads
+	_ = kiosk.(*net.TCPConn).SetReadBuffer(4096)
+	kind, id, _ := p.frame()
+	if kind != tOpen {
+		t.Fatalf("frame %d", kind)
+	}
+	p.send(tOpened, id, "")
+	chunk := strings.Repeat("x", 64<<10)
+	for i := 0; i < 48; i++ { // 3 MB
+		p.send(tData, id, chunk)
+	}
+	start := time.Now()
+	k, sid, why := p.frame()
+	if k != tClose || sid != id || why != "the kiosk does not keep up" {
+		t.Fatalf("frame %d for stream %d: %q", k, sid, why)
+	}
+	if d := time.Since(start); d < 2*time.Second {
+		t.Fatalf("closed after %v, before the kiosk had relayStall", d)
+	}
+}
+
+// An intercom whose close got lost with the mobile network announces itself at
+// home: its tunnel answers no ping, so the gateway ends it and lists the
+// intercom at its own address.
+func TestRelayIntercomAtHomeEndsItsTunnel(t *testing.T) {
+	store, err := gateway.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(gateway.Config{IntercomKey: relayKey,
+		SIP: gateway.SIPConfig{Server: "pbx", LocalIP: "127.0.0.1", RTPMin: 10000, RTPMax: 10100}}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := gateway.NewManager(store, 0, 0)
+	mgr.Relay().SetPorts(0, 0)
+	d := gateway.NewDiscovery()
+	mgr.SetDiscovery(d)
+	srv := httptest.NewServer(http.HandlerFunc(mgr.Relay().ServeHTTP))
+	t.Cleanup(srv.Close)
+	mgr.Relay().SetAsk(300 * time.Millisecond)
+	p, welcome := dialIntercom(t, "ws"+strings.TrimPrefix(srv.URL, "http"), relayKey)
+	p.c.SetPingHandler(func(string) error { return nil }) // gone with the mobile network
+	port := int(welcome["port"].(float64))
+
+	// The gateway's own announcement, as it comes back from the network, ends nothing.
+	d.HandlePacket(gateway.IntercomAnnouncement("intercom-1", "Pixel", "test", port, false, net.ParseIP("127.0.0.1"), 4500), from("127.0.0.1"))
+	if k, ok := d.Lookup("intercom-1"); !ok || !k.Relay {
+		t.Fatalf("after its own announcement: %+v %v", k, ok)
+	}
+
+	d.HandlePacket(announcement("intercom-1", "Pixel", "192.168.1.12", 2324, 120), from("192.168.1.12"))
+	_ = p.c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		if _, _, err := p.c.ReadMessage(); err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				t.Fatal("the tunnel is still open")
+			}
+			break
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(mgr.Relay().Intercoms()) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("still listed: %+v", mgr.Relay().Intercoms())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if k, ok := d.Lookup("intercom-1"); !ok || k.Relay || k.Address != "192.168.1.12" || k.Port != 2324 {
+		t.Fatalf("lookup: %+v %v", k, ok)
+	}
+}
+
+// An intercom heard on the home network that still answers through its tunnel
+// keeps it: it takes the relay on purpose, e.g. over mobile data while its
+// Wi-Fi is still connected.
+func TestRelayIntercomAtHomeThatAnswersKeepsItsTunnel(t *testing.T) {
+	store, err := gateway.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Update(gateway.Config{IntercomKey: relayKey,
+		SIP: gateway.SIPConfig{Server: "pbx", LocalIP: "127.0.0.1", RTPMin: 10000, RTPMax: 10100}}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := gateway.NewManager(store, 0, 0)
+	mgr.Relay().SetPorts(0, 0)
+	mgr.Relay().SetAsk(300 * time.Millisecond)
+	d := gateway.NewDiscovery()
+	mgr.SetDiscovery(d)
+	srv := httptest.NewServer(http.HandlerFunc(mgr.Relay().ServeHTTP))
+	t.Cleanup(srv.Close)
+	p, _ := dialIntercom(t, "ws"+strings.TrimPrefix(srv.URL, "http"), relayKey)
+	pinged := make(chan struct{}, 4)
+	p.c.SetPingHandler(func(data string) error {
+		pinged <- struct{}{}
+		return p.c.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
+	})
+	read := make(chan error, 1)
+	go func() {
+		for {
+			if _, _, err := p.c.ReadMessage(); err != nil {
+				read <- err
+				return
+			}
+		}
+	}()
+
+	d.HandlePacket(announcement("intercom-1", "Pixel", "192.168.1.12", 2324, 120), from("192.168.1.12"))
+	select {
+	case <-pinged:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no ping")
+	}
+	d.HandlePacket(announcement("intercom-1", "Pixel", "192.168.1.12", 2324, 120), from("192.168.1.12"))
+	select {
+	case err := <-read:
+		t.Fatalf("the tunnel ended: %v", err)
+	case <-time.After(time.Second):
+	}
+	if len(pinged) != 0 {
+		t.Fatal("asked again")
+	}
+	if n := len(mgr.Relay().Intercoms()); n != 1 {
+		t.Fatalf("%d intercoms listed", n)
 	}
 }

@@ -168,8 +168,12 @@ func TestIntercomAnnouncement(t *testing.T) {
 func TestDiscoveryRelayHooks(t *testing.T) {
 	d := gateway.NewDiscovery()
 	asked := 0
-	d.SetRelayHooks(func() { asked++ }, func(id string) bool { return id == "intercom-1" }, nil)
+	home := 0
+	d.SetRelayHooks(func() { asked++ }, func(id string) bool { return id == "intercom-1" }, func(string) { home++ }, nil)
 	d.HandlePacket(gateway.IntercomAnnouncement("intercom-1", "Pixel", "1.1.0", 2331, false, net.ParseIP("192.168.1.10"), 4500), from("192.168.1.10"))
+	if home != 0 {
+		t.Fatal("the gateway's own announcement counted as the intercom at home")
+	}
 	d.HandlePacket(announcement("a1b2", "Küche", "192.168.1.50", 2324, 120), from("192.168.1.50"))
 	if l := d.List(); len(l) != 1 || l[0].ID != "a1b2" {
 		t.Fatalf("kiosks: %+v", l)
@@ -193,7 +197,7 @@ func TestGatewayAnnouncement(t *testing.T) {
 	}
 	d := gateway.NewDiscovery()
 	asked := 0
-	d.SetRelayHooks(func() { asked++ }, func(string) bool { return false }, nil)
+	d.SetRelayHooks(func() { asked++ }, func(string) bool { return false }, nil, nil)
 	query := dnsName([]byte{0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}, "_ks-intercom-gw._tcp.local")
 	d.HandlePacket(append(query, 0, 12, 0, 1), from("192.168.1.20"))
 	if asked != 1 {
@@ -203,5 +207,25 @@ func TestGatewayAnnouncement(t *testing.T) {
 	d.HandlePacket(b, from("192.168.1.10"))
 	if l := d.List(); len(l) != 0 {
 		t.Fatalf("kiosks: %+v", l)
+	}
+}
+
+// An intercom in the tunnel that announces itself is on the home network: the
+// relay hears of it, and the intercom is listed at its own address. Its goodbye
+// as it leaves tells the relay nothing.
+func TestDiscoveryIntercomAtHome(t *testing.T) {
+	d := gateway.NewDiscovery()
+	var home []string
+	d.SetRelayHooks(func() {}, func(id string) bool { return id == "intercom-1" }, func(id string) { home = append(home, id) }, nil)
+	d.HandlePacket(announcement("intercom-1", "Pixel", "192.168.1.12", 2324, 0), from("192.168.1.12"))
+	if len(home) != 0 {
+		t.Fatalf("a goodbye counted as home: %v", home)
+	}
+	d.HandlePacket(announcement("intercom-1", "Pixel", "192.168.1.12", 2324, 120), from("192.168.1.12"))
+	if len(home) != 1 || home[0] != "intercom-1" {
+		t.Fatalf("home: %v", home)
+	}
+	if k, ok := d.Lookup("intercom-1"); !ok || k.Address != "192.168.1.12" || k.Port != 2324 {
+		t.Fatalf("lookup: %+v %v", k, ok)
 	}
 }

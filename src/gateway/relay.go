@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -59,6 +60,21 @@ const (
 	relayChunk      = 32 << 10
 	relayKioskEvery = 30 * time.Second
 	relayOpenWait   = 10 * time.Second // for the intercom to connect to its server
+	// relayIdle is how long a tunnel may stay silent. The Android app sends
+	// its keepalive every 4 to 7 minutes, Doze may stretch that; an intercom gone
+	// from the mobile network without a close is given up after this.
+	relayIdle = 20 * time.Minute
+	// relayStall is how long a kiosk may take nothing from its stream before
+	// that stream alone is closed; the tunnel and the other streams go on.
+	relayStall = 3 * time.Second
+	// relayAsk is how long an intercom heard on the home network has to
+	// answer a ping through its tunnel. One that answers keeps the tunnel: it
+	// takes the relay for a reason, e.g. its traffic goes over mobile data
+	// while its Wi-Fi is still connected and announces it.
+	relayAsk = 5 * time.Second
+	// relayQueue is how many of the intercom's bytes may wait for one kiosk.
+	relayQueue    = 4 << 20
+	relayQueueLen = 4096 // and how many messages
 
 	RelayPortMin  = 2330 // the default range for the intercoms' ports
 	RelayPortMax  = 2349
@@ -106,8 +122,44 @@ type Relay struct {
 	portRange *[2]int        // set by tests; else the configuration's
 	ports     map[string]int // the port each intercom had last
 	used      map[int]bool
-	slug      string       // the HA app's slug in Home Assistant
-	selfPorts map[int]bool // the gateway's own intercom ports, which an intercom answers a call at
+	slug      string        // the HA app's slug in Home Assistant
+	selfPorts map[int]bool  // the gateway's own intercom ports, which an intercom answers a call at
+	idle      time.Duration // how long a tunnel may be silent; relayIdle unless a test sets it
+	ask       time.Duration // how long an intercom has to answer a ping; relayAsk unless a test sets it
+}
+
+// SetIdle sets how long a tunnel may stay silent before it is given up, for
+// tests; 0 is the default.
+func (r *Relay) SetIdle(d time.Duration) {
+	r.mu.Lock()
+	r.idle = d
+	r.mu.Unlock()
+}
+
+// SetAsk sets how long an intercom heard on the home network has to answer a
+// ping through its tunnel, for tests; 0 is the default.
+func (r *Relay) SetAsk(d time.Duration) {
+	r.mu.Lock()
+	r.ask = d
+	r.mu.Unlock()
+}
+
+func (r *Relay) askTime() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ask == 0 {
+		return relayAsk
+	}
+	return r.ask
+}
+
+func (r *Relay) idleTime() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.idle == 0 {
+		return relayIdle
+	}
+	return r.idle
 }
 
 func NewRelay(store *Store, disc func() *Discovery) *Relay {
@@ -188,9 +240,9 @@ func (r *Relay) Intercoms() []RelayIntercom {
 	out := []RelayIntercom{}
 	for _, t := range ts {
 		t.mu.Lock()
-		n := len(t.streams)
+		n, port := len(t.streams), t.port
 		t.mu.Unlock()
-		out = append(out, RelayIntercom{t.id, t.name, t.version, t.user, t.addr, t.port,
+		out = append(out, RelayIntercom{t.id, t.name, t.version, t.user, t.addr, port,
 			int(time.Since(t.since).Seconds()), n})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -236,7 +288,8 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		addr, _, _ = net.SplitHostPort(req.RemoteAddr)
 	}
 	t := &tunnel{relay: r, conn: conn, user: req.Header.Get("X-Remote-User-Name"), addr: addr,
-		streams: map[uint32]*stream{}, since: time.Now(), finished: make(chan struct{})}
+		streams: map[uint32]*stream{}, since: time.Now(), finished: make(chan struct{}),
+		pong: make(chan struct{}, 1)}
 	defer close(t.finished)
 	if err := t.hello(); err != nil {
 		log.Printf("relay: tunnel from %s refused: %v", addr, err)
@@ -274,11 +327,13 @@ type tunnel struct {
 	tls               bool
 	user, addr        string
 	since             time.Time
-	ln                net.Listener // port P, nil when none was free
-	port              int
 	finished          chan struct{} // closed once the port is given back
+	home              atomic.Bool   // the intercom announced itself on the home network
+	pong              chan struct{} // the intercom answered the gateway's ping
 
 	mu      sync.Mutex
+	ln      net.Listener // port P, nil when none was free; set after the tunnel is listed
+	port    int
 	streams map[uint32]*stream
 	lastID  uint32 // the last even id the gateway gave out
 	why     string // why the tunnel ended, for the log
@@ -297,6 +352,14 @@ func (t *tunnel) setReason(why string) {
 		t.why = why
 	}
 	t.mu.Unlock()
+}
+
+// portNow is the intercom's port P, 0 before it has one or when none was free.
+// Other goroutines read it here: the tunnel is listed before its port is set.
+func (t *tunnel) portNow() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.port
 }
 
 func (t *tunnel) reason() string {
@@ -328,7 +391,7 @@ func readError(err error) string {
 	}
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
-		return "timed out reading the tunnel"
+		return "the intercom was silent too long"
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return "the connection broke (EOF)"
@@ -339,9 +402,10 @@ func readError(err error) string {
 // stream is one TCP connection carried in the tunnel. in holds the intercom's
 // bytes for the kiosk; nil in it means the intercom closed the stream.
 type stream struct {
-	in   chan []byte
-	done chan struct{}
-	once sync.Once
+	in      chan []byte
+	pending atomic.Int64 // bytes in in, at most relayQueue
+	done    chan struct{}
+	once    sync.Once
 
 	opened     chan struct{} // the intercom reached its server; gateway's streams only
 	openedOnce sync.Once
@@ -372,8 +436,13 @@ func (t *tunnel) hello() error {
 	if !intercomID.MatchString(h.ID) {
 		return errors.New("invalid intercom id")
 	}
-	if !t.relay.ver.Verify(t.relay.store.Get().IntercomKey, h.Token, relayCallID) {
+	from, ok := t.relay.ver.VerifyFrom(t.relay.store.Get().IntercomKey, h.Token, relayCallID)
+	if !ok {
 		return errors.New("wrong intercom key")
+	}
+	// The token names the intercom; another intercom's id would push its tunnel out.
+	if from != h.ID {
+		return errors.New("the token is for another intercom")
 	}
 	t.id, t.name, t.version, t.tls = h.ID, h.Name, h.Version, h.TLS
 	return nil
@@ -401,12 +470,39 @@ func (t *tunnel) run() {
 			}
 		}()
 	}
+	// An intercom that vanished from the mobile network without a close would keep
+	// its port and its announcement for good: whatever it sends, its keepalive
+	// and WebSocket pings too, keeps the tunnel, silence beyond relayIdle ends it.
+	// HA's ingress proxies pass pings on (autoping off, PING forwarded).
+	idle := t.relay.idleTime()
+	alive := func() { _ = t.conn.SetReadDeadline(time.Now().Add(idle)) }
+	alive()
+	t.conn.SetPingHandler(func(data string) error {
+		alive()
+		err := t.conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(relayWriteWait))
+		if err != nil && !errors.Is(err, websocket.ErrCloseSent) {
+			var ne net.Error
+			if !errors.As(err, &ne) || !ne.Timeout() {
+				return err
+			}
+		}
+		return nil
+	})
+	t.conn.SetPongHandler(func(string) error {
+		alive()
+		select {
+		case t.pong <- struct{}{}:
+		default:
+		}
+		return nil
+	})
 	for {
 		kind, msg, err := t.conn.ReadMessage()
 		if err != nil {
 			t.setReason(readError(err))
 			return
 		}
+		alive()
 		if kind != websocket.BinaryMessage {
 			// The intercom's keepalive: it asks every few minutes, and a missing pong tells it
 			// that the tunnel is gone. Other control messages are ignored.
@@ -478,16 +574,16 @@ func (t *tunnel) open(id uint32, addr string) {
 		_ = t.send(frameClose, id, []byte("not a kiosk"))
 		return
 	}
-	s := &stream{in: make(chan []byte, 64), done: make(chan struct{})}
+	s := &stream{in: make(chan []byte, relayQueueLen), done: make(chan struct{})}
 	t.mu.Lock()
 	t.streams[id] = s
 	t.mu.Unlock()
 	go t.dial(id, s, addr)
 }
 
-// data hands the intercom's bytes to a stream, nil for its close. It waits while
-// the stream's queue is full, which holds up the whole tunnel until the
-// kiosk has taken them.
+// data hands the intercom's bytes to a stream, nil for its close, and never
+// waits: the tunnel goes on reading for the other streams. A stream whose
+// kiosk lets more than relayQueue pile up is closed.
 func (t *tunnel) data(id uint32, b []byte) {
 	t.mu.Lock()
 	s := t.streams[id]
@@ -495,10 +591,27 @@ func (t *tunnel) data(id uint32, b []byte) {
 	if s == nil {
 		return
 	}
-	select {
-	case s.in <- b:
-	case <-s.done:
+	if s.pending.Add(int64(len(b))) <= relayQueue {
+		select {
+		case s.in <- b:
+			return
+		case <-s.done:
+			return
+		default:
+		}
 	}
+	t.stalled(id, s)
+}
+
+// stalled closes a stream whose kiosk does not keep up.
+func (t *tunnel) stalled(id uint32, s *stream) {
+	select {
+	case <-s.done:
+		return
+	default:
+	}
+	log.Printf("relay: intercom %q: stream %d to a kiosk stalled, closing it", t.name, id)
+	t.drop(id, s, "the kiosk does not keep up")
 }
 
 // accept takes the kiosks' connections on port P and asks the intercom to
@@ -517,7 +630,7 @@ func (t *tunnel) accept() {
 		}
 		t.lastID += 2
 		id := t.lastID
-		s := &stream{in: make(chan []byte, 64), done: make(chan struct{}), opened: make(chan struct{}), conn: c}
+		s := &stream{in: make(chan []byte, relayQueueLen), done: make(chan struct{}), opened: make(chan struct{}), conn: c}
 		t.streams[id] = s
 		t.mu.Unlock()
 		// Who connects goes along, so the intercom can answer each kiosk for
@@ -577,8 +690,14 @@ func (t *tunnel) pipe(id uint32, s *stream, c net.Conn) {
 					t.drop(id, s, "")
 					return
 				}
-				if _, err := c.Write(b); err != nil {
-					t.drop(id, s, "")
+				s.pending.Add(-int64(len(b)))
+				if err := writeKiosk(c, b); err != nil {
+					var ne net.Error
+					if errors.As(err, &ne) && ne.Timeout() {
+						t.stalled(id, s)
+					} else {
+						t.drop(id, s, "")
+					}
 					return
 				}
 			case <-s.done:
@@ -607,6 +726,20 @@ func (t *tunnel) pipe(id uint32, s *stream, c net.Conn) {
 		}
 	}
 	t.drop(id, s, "")
+}
+
+// writeKiosk writes in pieces, each with relayStall to go out: a kiosk that
+// takes nothing for that long fails the write, a slow one does not.
+func writeKiosk(c net.Conn, b []byte) error {
+	for len(b) > 0 {
+		n := min(len(b), relayChunk)
+		_ = c.SetWriteDeadline(time.Now().Add(relayStall))
+		if _, err := c.Write(b[:n]); err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
 }
 
 // drop ends a stream once: it closes the kiosk side and tells the intercom.
