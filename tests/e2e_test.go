@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -269,4 +270,99 @@ func TestCallFollowsKioskToNewAddress(t *testing.T) {
 	pbx.wait(180, 5*time.Second)
 	pbx.send("CANCEL", "call-mdns@pbx", 1, "", nil)
 	pbx.wait(487, 3*time.Second)
+}
+
+// level is a tone's amplitude in samples at the given rate (Goertzel).
+func level(s []int16, f, rate float64) float64 {
+	w := 2 * math.Pi * f / rate
+	var s1, s2 float64
+	for _, v := range s {
+		s1, s2 = float64(v)+2*math.Cos(w)*s1-s2, s1
+	}
+	return 2 * math.Sqrt(s1*s1+s2*s2-2*math.Cos(w)*s1*s2) / float64(len(s))
+}
+
+// answered sets up a call with one answering kiosk and returns it, the PBX,
+// the gateway's 200 OK and the To tag.
+func answered(t *testing.T, media string) (*fakeKiosk, *fakePBX, *msg, string) {
+	t.Helper()
+	k := newFakeKiosk(t, testKey, "answer")
+	_, pbx := setup(t, testKey, k)
+	pbx.media = media
+	pbx.invite("call-w@pbx")
+	ok := pbx.wait(200, 8*time.Second)
+	toTag := param(ok.get("to"), "tag")
+	pbx.send("ACK", "call-w@pbx", 1, toTag, nil)
+	return k, pbx, ok, toTag
+}
+
+// rtpPacket is a packet of payload type pt.
+func rtpPacket(pt uint8, seq uint16, ts uint32, payload []byte) []byte {
+	pkt := make([]byte, 12, 12+len(payload))
+	pkt[0], pkt[1] = 0x80, pt
+	binary.BigEndian.PutUint16(pkt[2:], seq)
+	binary.BigEndian.PutUint32(pkt[4:], ts)
+	binary.BigEndian.PutUint32(pkt[8:], 0xABCDEF)
+	return append(pkt, payload...)
+}
+
+// Offered G.722, the gateway takes it before G.711, and a 6 kHz tone, which
+// G.711 at 8 kHz cannot carry, reaches the kiosk; the kiosk's tone comes back
+// as G.722, 160 bytes and 160 timestamp ticks per 20 ms.
+func TestWidebandCallWithG722(t *testing.T) {
+	k, pbx, ok, toTag := answered(t,
+		"0 9 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:9 G722/8000\r\na=rtpmap:101 telephone-event/8000")
+	if !strings.Contains(string(ok.body), "m=audio ") || !strings.Contains(string(ok.body), " RTP/AVP 9\r\n") ||
+		!strings.Contains(string(ok.body), "a=rtpmap:9 G722/8000") {
+		t.Fatalf("answer does not take G.722:\n%s", ok.body)
+	}
+
+	heard := make(chan float64, 1)
+	go func() {
+		buf := make([]byte, 2048)
+		pbx.rtp.SetReadDeadline(time.Now().Add(5 * time.Second))
+		dec := audio.NewG722Decoder()
+		var pcm []int16
+		var lastTS uint32
+		for len(pcm) < 16000 {
+			n, _, err := pbx.rtp.ReadFromUDP(buf)
+			if err != nil {
+				break
+			}
+			ts := binary.BigEndian.Uint32(buf[4:])
+			if buf[1]&0x7F != 9 || n != 12+160 || (lastTS != 0 && ts-lastTS != 160) {
+				t.Errorf("packet: type %d, %d bytes, timestamp +%d", buf[1]&0x7F, n, ts-lastTS)
+				break
+			}
+			lastTS = ts
+			pcm = dec.Decode(buf[12:n], pcm)
+		}
+		heard <- level(pcm, 440, 16000)
+	}()
+
+	gw := mediaAddr(ok)
+	enc := audio.NewG722Encoder()
+	for i := 0; i < 60; i++ {
+		s := make([]int16, 320)
+		for j := range s {
+			s[j] = int16(6000 * math.Sin(2*math.Pi*6000*float64(i*320+j)/16000))
+		}
+		pbx.rtp.WriteToUDP(rtpPacket(9, uint16(100+i), uint32(160*i), enc.Encode(s, nil)), gw)
+		time.Sleep(20 * time.Millisecond)
+	}
+	var got []int16
+	for len(k.frames) > 0 {
+		got = append(got, samples(<-k.frames)...)
+	}
+	if len(got) < 8000 {
+		t.Fatalf("the kiosk got %d samples", len(got))
+	}
+	if l := level(got[1600:], 6000, 16000); l < 3000 {
+		t.Fatalf("a 6 kHz tone reached the kiosk at %.0f of 6000", l)
+	}
+	if l := <-heard; l < 4000 {
+		t.Fatalf("the kiosk's 440 Hz tone reached the PBX at %.0f of 8000", l)
+	}
+	pbx.send("BYE", "call-w@pbx", 2, toTag, nil)
+	pbx.wait(200, 3*time.Second)
 }

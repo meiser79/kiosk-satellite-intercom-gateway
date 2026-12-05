@@ -22,6 +22,10 @@ relay intercoms TCP 2330–2349 (see below), mDNS UDP 5353 (listening is optiona
 responder holds it, the gateway asks every 30 s). The HA app uses the host network because
 SIP/RTP and the kiosks' callbacks need the real LAN address.
 
+Audio: allow **G.722** for the bridges' extensions in the PBX (in Asterisk
+`allow=g722,ulaw,alaw`) for wideband audio; the kiosks record and play at 16 kHz, as G.722 does. Without
+it the gateway uses G.711 (ulaw/alaw) at 8 kHz.
+
 ## Calls away from home (relay)
 
 With the gateway, the [Intercom Satellite](https://github.com/meiser79/intercom-satellite) Android

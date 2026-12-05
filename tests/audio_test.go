@@ -1,7 +1,9 @@
 package tests
 
 import (
+	"bytes"
 	"math"
+	"os"
 	"reflect"
 	"testing"
 
@@ -90,5 +92,63 @@ func TestResampleIsChunkIndependent(t *testing.T) {
 	hi := tone(2000)
 	if !reflect.DeepEqual(d1.Process(hi, nil), append(d2.Process(hi[:501], nil), d2.Process(hi[501:], nil)...)) {
 		t.Error("downsampler output depends on chunking")
+	}
+}
+
+// Vectors from ffmpeg's G.722 (tests/testdata, made with ffmpeg -c:a g722 and
+// decoded with it): a 1 kHz and a 5.5 kHz tone with noise, 0.25 s at 16 kHz.
+// Both directions must match it bit for bit.
+func TestG722MatchesFFmpeg(t *testing.T) {
+	read := func(name string) []byte {
+		b, err := os.ReadFile("testdata/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	in := audio.PCMSamples(read("g722-in.pcm"))
+	coded := read("g722-ffmpeg.g722")
+	decoded := audio.PCMSamples(read("g722-ffmpeg-decoded.pcm"))
+	if got := audio.NewG722Encoder().Encode(in, nil); !bytes.Equal(got, coded) {
+		t.Errorf("encoding differs from ffmpeg's (%d bytes, want %d)", len(got), len(coded))
+	}
+	if got := audio.NewG722Decoder().Decode(coded, nil); !reflect.DeepEqual(got, decoded) {
+		t.Errorf("decoding differs from ffmpeg's (%d samples, want %d)", len(got), len(decoded))
+	}
+}
+
+// G.722 keeps what G.711 at 8 kHz cuts off: a 6 kHz tone comes through, at
+// its level, after the codec's delay of 22 samples.
+func TestG722KeepsWideband(t *testing.T) {
+	for _, f := range []float64{1000, 6000} {
+		in := make([]int16, 3200)
+		for i := range in {
+			in[i] = int16(8000 * math.Sin(2*math.Pi*f*float64(i)/16000))
+		}
+		out := audio.NewG722Decoder().Decode(audio.NewG722Encoder().Encode(in, nil), nil)
+		if len(out) != len(in) {
+			t.Fatalf("%v Hz: %d samples, want %d", f, len(out), len(in))
+		}
+		var sig, noise float64
+		for i := 400; i < len(in); i++ {
+			d := float64(out[i]) - float64(in[i-22])
+			sig += float64(in[i-22]) * float64(in[i-22])
+			noise += d * d
+		}
+		if snr := 10 * math.Log10(sig/noise); snr < 20 {
+			t.Errorf("%v Hz: SNR %.1f dB", f, snr)
+		}
+	}
+}
+
+// Frames arrive in sizes of any length; an odd sample waits for the next one.
+func TestG722IsChunkIndependent(t *testing.T) {
+	in := tone(1001)
+	whole := audio.NewG722Encoder().Encode(in, nil)
+	e := audio.NewG722Encoder()
+	parts := e.Encode(in[:333], nil)
+	parts = e.Encode(in[333:], parts)
+	if !bytes.Equal(whole, parts) {
+		t.Error("encoder output depends on chunking")
 	}
 }

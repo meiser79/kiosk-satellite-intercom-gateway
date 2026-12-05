@@ -298,7 +298,14 @@ func parseSDP(body []byte) (*sdpOffer, error) {
 	return &sdpOffer{addr: &net.UDPAddr{IP: a, Port: port}, pts: pts}, nil
 }
 
+// pickCodec takes G.722 when it is offered, for 16 kHz audio like the kiosks'
+// without conversion; otherwise the first G.711 the offer lists.
 func (o *sdpOffer) pickCodec() (uint8, bool) {
+	for _, p := range o.pts {
+		if p == audio.G722 {
+			return audio.G722, true
+		}
+	}
 	for _, p := range o.pts {
 		if p == audio.PCMU || p == audio.PCMA {
 			return uint8(p), true
@@ -311,9 +318,13 @@ func (o *sdpOffer) pickCodec() (uint8, bool) {
 // line, which RFC 4566 wants decimal: Asterisk rejects "Invalid SDP origin
 // line" when they start with a letter.
 func buildSDP(ip string, port int, pt uint8, sess, ver uint32) []byte {
+	// G.722 names a clock of 8000 Hz although it samples at 16 kHz (RFC 3551).
 	name := "PCMU"
-	if pt == audio.PCMA {
+	switch pt {
+	case audio.PCMA:
 		name = "PCMA"
+	case audio.G722:
+		name = "G722"
 	}
 	return []byte(fmt.Sprintf("v=0\r\no=- %d %d IN IP4 %s\r\ns=ks-intercom-gateway\r\nc=IN IP4 %s\r\nt=0 0\r\nm=audio %d RTP/AVP %d\r\na=rtpmap:%d %s/8000\r\na=ptime:20\r\na=sendrecv\r\n",
 		sess, ver, ip, ip, port, pt, pt, name))
