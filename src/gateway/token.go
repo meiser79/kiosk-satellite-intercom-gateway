@@ -21,6 +21,11 @@ import (
 
 const tokenTTL = 60 * time.Second
 
+// tokenSkew is how far another device's clock may run ahead: a token that
+// expires later than tokenTTL plus this is refused, so none stays good, or
+// in seen, for long.
+const tokenSkew = 5 * time.Minute
+
 // KeyFingerprint is what the identity endpoint reports: the first eight
 // hex digits of SHA-256(key).
 func KeyFingerprint(key string) string {
@@ -52,8 +57,25 @@ func IssueToken(key, callID, from string) string {
 
 // Verifier checks incoming tokens: signature, call id, expiry, single use.
 type Verifier struct {
-	mu   sync.Mutex
-	seen map[string]int64
+	mu    sync.Mutex
+	seen  map[string]int64
+	clock func() time.Time
+}
+
+// SetClock makes the verifier take the time from now, for tests.
+func (v *Verifier) SetClock(now func() time.Time) {
+	v.mu.Lock()
+	v.clock = now
+	v.mu.Unlock()
+}
+
+func (v *Verifier) now() time.Time {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.clock != nil {
+		return v.clock()
+	}
+	return time.Now()
 }
 
 // Verify checks a token for a call id and burns it.
@@ -94,8 +116,9 @@ func (v *Verifier) VerifyFrom(key, token, callID string) (from string, ok bool) 
 		return "", false
 	}
 	exp := int64(expF)
-	now := time.Now().UnixMilli()
-	if exp <= now {
+	t := v.now()
+	now := t.UnixMilli()
+	if exp <= now || exp > t.Add(tokenTTL+tokenSkew).UnixMilli() {
 		return "", false
 	}
 	v.mu.Lock()

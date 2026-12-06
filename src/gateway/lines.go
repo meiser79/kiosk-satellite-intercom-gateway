@@ -233,6 +233,13 @@ func (m *Manager) runLine(ctx context.Context, c *lineCall, ua *SIPUA, cfg Confi
 		c.cancel()
 		m.mu.Lock()
 		delete(m.lineCalls, c.id)
+		// An audio socket that came too late: lineAudio hands it over only
+		// while the call is listed, so none comes after this.
+		select {
+		case conn := <-c.audio:
+			conn.Close()
+		default:
+		}
 		m.mu.Unlock()
 		log.Printf("line %q: %q done after %s", c.line.Name, c.caller.Name, time.Since(c.since).Round(time.Second))
 	}()
@@ -337,6 +344,12 @@ func (m *Manager) lineAudio(w http.ResponseWriter, req *http.Request, id string)
 	}
 	conn, err := lineUpgrader.Upgrade(w, req, nil)
 	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lineCalls[id] != c {
+		conn.Close() // the call ended meanwhile
 		return
 	}
 	select {

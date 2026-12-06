@@ -89,18 +89,19 @@ func main() {
 	sig := mgr.SignalHandler()
 	go func() {
 		log.Printf("signal listener on :%d", sigPort)
-		log.Fatal(http.ListenAndServe(":"+strconv.Itoa(sigPort), sig))
+		srv := &http.Server{Addr: ":" + strconv.Itoa(sigPort), Handler: sig, ReadHeaderTimeout: 10 * time.Second}
+		log.Fatal(srv.ListenAndServe())
 	}()
 	if certErr == nil {
 		go func() {
-			srv := &http.Server{Addr: ":" + strconv.Itoa(sigTLSPort), Handler: sig,
+			srv := &http.Server{Addr: ":" + strconv.Itoa(sigTLSPort), Handler: sig, ReadHeaderTimeout: 10 * time.Second,
 				TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
 			log.Printf("signal listener (TLS) on :%d", sigTLSPort)
 			log.Fatal(srv.ListenAndServeTLS("", ""))
 		}()
 	}
 
-	srv := &http.Server{Addr: uiAddr, Handler: gateway.IngressOnly(gateway.NewUI(store, mgr, logs))}
+	srv := &http.Server{Addr: uiAddr, Handler: gateway.IngressOnly(gateway.NewUI(store, mgr, logs)), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		log.Printf("ks-intercom-gateway %s, UI on %s, config in %s", gateway.Version, uiAddr, configDir)
 		if err := srv.ListenAndServe(); err != http.ErrServerClosed {
