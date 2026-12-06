@@ -864,5 +864,3 @@ func (ua *SIPUA) dropCall(id string) {
 	delete(ua.calls, id)
 	ua.mu.Unlock()
 }
-
-var _ = strings.TrimSpace

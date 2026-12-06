@@ -22,6 +22,7 @@ Asterisk ── SIP/RTP (G.722 or G.711) ──▶ Gateway ── HTTP + WebSock
 ## Not included
 - Dialing any number from a kiosk: a kiosk calls only the numbers set up as lines
 - SIP over TCP or TLS
+- An INVITE without SDP (late offer): it is refused with 488
 - SRTP
 - IPv6 on the SIP side
 - Codecs other than G.722, PCMU and PCMA, e.g. Opus or G.729

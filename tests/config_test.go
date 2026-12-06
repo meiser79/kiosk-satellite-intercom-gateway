@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -177,4 +178,22 @@ func TestRelayPortRange(t *testing.T) {
 	if r := store.Get().Relay; r.PortMin != 2400 || r.PortMax != 2400 {
 		t.Fatalf("saved range %+v", r)
 	}
+}
+
+// The app's version in config.yaml, which Home Assistant shows and updates
+// by, is the one the gateway reports.
+func TestVersionMatchesTheApp(t *testing.T) {
+	b, err := os.ReadFile("../config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(l, "version:"); ok {
+			if v = strings.Trim(strings.TrimSpace(v), `"'`); v != gateway.Version {
+				t.Fatalf("config.yaml says %q, the gateway %q", v, gateway.Version)
+			}
+			return
+		}
+	}
+	t.Fatal("no version in config.yaml")
 }

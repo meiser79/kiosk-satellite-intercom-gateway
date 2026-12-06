@@ -2,7 +2,8 @@
 
 Open **Intercom Gateway** in the sidebar (ingress). There you enter:
 
-1. the **intercom key** (the same one the kiosks use under Intercom),
+1. the **intercom key** (the same one the kiosks use under Intercom; make it long and random,
+   since every kiosk, intercom and line shows anyone on the network a short hash of it),
 2. the **PBX** (Asterisk), and
 3. per **bridge** the SIP account and the kiosks that should ring.
 
