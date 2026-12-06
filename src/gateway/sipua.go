@@ -51,6 +51,7 @@ type SIPUA struct {
 	accts   map[string]*sipAccount
 	pending map[string]chan *sipMsg
 	calls   map[string]*SIPCall
+	outs    map[string]*SIPOutCall // calls the gateway placed (sipout.go)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -84,6 +85,7 @@ func NewSIPUA(cfg SIPConfig, accts []acctCfg, onInvite func(*SIPCall), onReg fun
 		localPort: conn.LocalAddr().(*net.UDPAddr).Port,
 		onInvite:  onInvite, onReg: onReg, keepAlive: SIPKeepAlive,
 		accts: map[string]*sipAccount{}, pending: map[string]chan *sipMsg{}, calls: map[string]*SIPCall{},
+		outs: map[string]*SIPOutCall{},
 	}
 	if ua.onReg == nil {
 		ua.onReg = func(string, string, string) {}
@@ -160,9 +162,16 @@ func (ua *SIPUA) Close() {
 	for _, c := range ua.calls {
 		calls = append(calls, c)
 	}
+	outs := make([]*SIPOutCall, 0, len(ua.outs))
+	for _, c := range ua.outs {
+		outs = append(outs, c)
+	}
 	ua.mu.Unlock()
 	accts := ua.accounts()
 	for _, c := range calls {
+		c.Hangup()
+	}
+	for _, c := range outs {
 		c.Hangup()
 	}
 	var wg sync.WaitGroup
@@ -528,7 +537,12 @@ func (ua *SIPUA) handleRequest(req *sipMsg, src *net.UDPAddr) {
 	callID := req.get("call-id")
 	ua.mu.Lock()
 	call := ua.calls[callID]
+	out := ua.outs[callID]
 	ua.mu.Unlock()
+	if out != nil && req.method != "CANCEL" {
+		out.handleRequest(req, src)
+		return
+	}
 	switch req.method {
 	case "OPTIONS":
 		r := ua.buildResponse(req, 200, "OK", "")

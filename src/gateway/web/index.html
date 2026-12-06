@@ -42,6 +42,13 @@ pre{max-height:240px;overflow:auto;background:#8881;padding:8px;border-radius:6p
 .kiosk .where{display:grid;grid-template-columns:minmax(0,1fr) 80px;gap:6px}
 input[readonly]{background:#8881;cursor:default;opacity:.85}
 @media(max-width:600px){.kiosk{grid-template-columns:1fr auto auto auto}.kiosk>input{grid-column:1/-1}}
+fieldset.table{min-width:0}
+.tablewrap{overflow-x:auto}
+table.lines{width:100%;border-collapse:collapse;min-width:560px}
+table.lines th{text-align:left;font-weight:normal;font-size:12px;opacity:.8;padding:0 4px 4px}
+table.lines td{padding:3px 4px;vertical-align:middle}
+table.lines td.ports{white-space:nowrap;font-size:12px;opacity:.65}
+table.lines td:last-child{width:1%}
 </style></head><body>
 <h1><button class="back" onclick="goBack()" title="Back" aria-label="Back">&#8592;</button>Kiosk Satellite Intercom Gateway</h1>
 <div id="msg"></div>
@@ -73,6 +80,15 @@ input[readonly]{background:#8881;cursor:default;opacity:.85}
  <div><label>Relay ports to (TCP)</label><input id="relayMax" type="number" oninput="dirty()"></div>
 </div>
 <p class="muted">Each intercom connected through the relay gets one port from this range; the kiosks call the intercom there. Connected intercoms with a port outside a new range reconnect.</p>
+</fieldset>
+
+<h2>Calling out</h2>
+<fieldset class="table"><div class="tablewrap"><table class="lines">
+ <thead><tr><th>Name</th><th>Number to dial</th><th>Call from the SIP account of</th><th>Enabled</th><th>Ports</th><th></th></tr></thead>
+ <tbody id="lines"></tbody></table></div>
+ <div id="noLines" class="muted">No line yet.</div>
+ <p><button class="small" onclick="addLine()">+ Line</button></p>
+ <p class="muted">Each line is an extra kiosk the kiosks and intercoms list, also away from home through the relay. A call to it goes to the line's number on the PBX, from the SIP account of the chosen bridge, which the PBX shows as the caller. The number must be dialable from that account's context. A bridge saved last time can be chosen. Each line has its own two ports, right after the relay ports; when those change, the lines move along.</p>
 </fieldset>
 
 <h2><span class="grow">Kiosks on the network</span><span id="mdnsState" class="muted"></span><button class="small" onclick="scan(this)">Search again</button></h2>
@@ -158,14 +174,35 @@ function fillForm(){
   const rl=cfg.relay||{};
   $('relayMin').value=rl.port_min||2330;$('relayMax').value=rl.port_max||2349;
   cfg.bridges=cfg.bridges||[];
+  cfg.lines=cfg.lines||[];
 }
+// The bridges a line can call from: saved ones, which have their id.
+function lineBridges(i){
+  const l=cfg.lines[i], ids=cfg.bridges.filter(b=>b.id);
+  if(!ids.some(b=>b.id===l.bridge))l.bridge=(ids.find(b=>b.enabled)||ids[0]||{}).id||'';
+  return ids.length?ids.map(b=>`<option value="${esc(b.id)}" ${b.id===l.bridge?'selected':''}>${esc(b.name||b.user||'Bridge')}${b.user?' ('+esc(b.user)+')':''}${b.enabled?'':' – disabled'}</option>`).join('')
+    :'<option value="">no bridge saved yet</option>';
+}
+function renderLines(){
+  $('lines').innerHTML=cfg.lines.map((l,i)=>`<tr>
+   <td><input value="${esc(l.name)}" placeholder="Mama" aria-label="Name" oninput="cfg.lines[${i}].name=this.value;dirty()"></td>
+   <td><input value="${esc(l.number)}" placeholder="600" aria-label="Number to dial" oninput="cfg.lines[${i}].number=this.value;dirty()"></td>
+   <td><select aria-label="Call from the SIP account of" onchange="cfg.lines[${i}].bridge=this.value;dirty()">${lineBridges(i)}</select></td>
+   <td><select aria-label="Enabled" onchange="cfg.lines[${i}].enabled=this.value=='1';dirty()">
+     <option value="1" ${l.enabled?'selected':''}>yes</option><option value="0" ${!l.enabled?'selected':''}>no</option></select></td>
+   <td class="ports">${l.port?l.port+', '+(l.port+1)+' TLS':'on save'}</td>
+   <td><button class="small" title="Remove" onclick="cfg.lines.splice(${i},1);dirty();render()">✕</button></td>
+  </tr>`).join('');
+  $('noLines').style.display=cfg.lines.length?'none':'';
+}
+function addLine(){cfg.lines.push({id:'',name:'',number:'',bridge:'',enabled:true,port:0});dirty();render()}
 async function loadFound(){
   try{
     const r=await (await fetch('api/kiosks')).json();
     found=r.kiosks||[];mdns=r;
   }catch(e){}
 }
-function render(){renderFound();renderBridges()}
+function render(){renderFound();renderBridges();renderLines()}
 
 function renderFound(){
   $('mdnsState').textContent=!mdns.enabled?'mDNS unavailable':mdns.listening?'':'port 5353 unavailable: kiosks cannot be found, add them by address';
@@ -279,6 +316,7 @@ async function save(){
   cfg.sip={server:$('sipServer').value.trim(),local_ip:$('sipLocalIP').value.trim(),local_port:+$('sipPort').value,
     rtp_min:+$('rtpMin').value,rtp_max:+$('rtpMax').value,ring_timeout:+$('ringTimeout').value};
   cfg.relay={port_min:+$('relayMin').value,port_max:+$('relayMax').value};
+  for(const l of cfg.lines){l.name=l.name.trim();l.number=l.number.trim()}
   // Found kiosks keep their current address as the last known one. Not an intercom in the relay's
   // tunnel: it is listed at the gateway's own address, which is no address of the intercom.
   for(const b of cfg.bridges)for(const k of b.kiosks||[]){const d=k.id&&foundFor(k);if(d&&!d.relay){k.host=d.address;k.port=d.port}}
@@ -317,7 +355,7 @@ async function poll(){
   try{
     const s=await (await fetch('api/status')).json();
     let h=s.accounts.map(a=>`<div>${esc(a.bridge)} (${esc(a.user)}): <b class="${a.state=='registered'?'ok':a.state=='error'?'err':'warn'}">${esc(a.state)}</b> ${esc(a.detail)}</div>`).join('');
-    h+=s.calls.map(c=>`<div>📞 ${esc(c.bridge)} ← ${esc(c.from)}: ${esc(c.state)}, ${c.seconds}s – ${esc((c.kiosks||[]).join(', '))}</div>`).join('');
+    h+=s.calls.map(c=>`<div>📞 ${esc(c.bridge)} ← ${esc(c.from)}: ${esc(c.state)}, ${c.seconds}s${(c.kiosks||[]).length?' – '+esc(c.kiosks.join(', ')):''}</div>`).join('');
     $('status').innerHTML=h||'<i>no active accounts</i>';
     $('log').textContent=await (await fetch('api/logs')).text();
     if(cfg){

@@ -148,7 +148,10 @@ type Relay struct {
 	resume    time.Duration // how long a broken tunnel waits; relayResume unless a test sets it
 	dialWait  time.Duration // how long connecting to a kiosk may take; relayDialWait unless a test sets it
 
-	targets targets // the kiosks' call ports and the host's own addresses (relaytarget.go)
+	targets targets  // the kiosks' call ports and the host's own addresses (relaytarget.go)
+	via     sync.Map // a stream's local address, as the gateway's servers see it, to its *tunnel
+
+	linesSaid map[string]DiscoveredKiosk // the lines as last announced, for their goodbyes (lines.go); under say
 }
 
 // SetIdle sets how long a tunnel may stay silent before it is given up, for
@@ -254,6 +257,9 @@ func (r *Relay) kiosksFor(self string) []RelayKiosk {
 			out = append(out, RelayKiosk{ID: k.ID, Name: k.Name, Address: k.Host, Port: port})
 		}
 	}
+	for _, k := range r.lineKiosks() {
+		out = append(out, RelayKiosk{k.ID, k.Name, k.Address, k.Port, false})
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Name != out[j].Name {
 			return out[i].Name < out[j].Name
@@ -283,7 +289,7 @@ func (r *Relay) allowed(addr, self string) (askAt int, ok bool) {
 	if ip := r.lanIP(); ip != nil && ip.String() == host {
 		// A bridge calling the intercom gives the gateway's own address for the
 		// answer, the hangup and the rest of the call's signals.
-		if r.selfPorts[p] {
+		if r.selfPorts[p] || r.linePort(p) {
 			return 0, true
 		}
 		// Not any other port: Home Assistant and its apps listen there too.
@@ -864,6 +870,7 @@ func (t *tunnel) dial(id uint32, s *stream, addr string, askAt int) {
 	}
 	s.conn = c
 	s.mu.Unlock()
+	t.relay.via.Store(c.LocalAddr().String(), t)
 	if t.send(frameOpened, id, nil) != nil {
 		t.drop(id, s, "")
 		return
@@ -952,6 +959,7 @@ func (t *tunnel) drop(id uint32, s *stream, reason string) {
 		s.mu.Unlock()
 		if c != nil {
 			c.Close()
+			t.relay.via.CompareAndDelete(c.LocalAddr().String(), t)
 		}
 		t.mu.Lock()
 		if t.streams[id] == s {
@@ -1018,4 +1026,13 @@ func truncate(s string, n int) string {
 		n--
 	}
 	return s[:n]
+}
+
+// tunnelFrom is the tunnel whose stream connects from remote, as one of the
+// gateway's own servers sees it, nil when none does.
+func (r *Relay) tunnelFrom(remote string) *tunnel {
+	if v, ok := r.via.Load(remote); ok {
+		return v.(*tunnel)
+	}
+	return nil
 }

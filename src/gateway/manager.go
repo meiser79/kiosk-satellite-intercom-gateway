@@ -24,15 +24,17 @@ type Manager struct {
 	store               *Store
 	sigPort, sigTLSPort int
 
-	mu   sync.Mutex
-	cfg  Config
-	ic   *icClient
-	ua   *SIPUA
-	ver  Verifier
-	legs map[string]*leg
-	runs map[*callRun]struct{}
-	reg  map[string]regStatus
-	disc *Discovery
+	mu        sync.Mutex
+	cfg       Config
+	ic        *icClient
+	ua        *SIPUA
+	ver       Verifier
+	legs      map[string]*leg
+	runs      map[*callRun]struct{}
+	reg       map[string]regStatus
+	disc      *Discovery
+	lineCalls map[string]*lineCall // calls to the lines, by call id
+	lines     lineServers
 
 	relay *Relay
 }
@@ -41,6 +43,7 @@ func NewManager(store *Store, sigPort, sigTLSPort int) *Manager {
 	m := &Manager{
 		store: store, sigPort: sigPort, sigTLSPort: sigTLSPort,
 		legs: map[string]*leg{}, runs: map[*callRun]struct{}{}, reg: map[string]regStatus{},
+		lineCalls: map[string]*lineCall{},
 	}
 	m.relay = NewRelay(store, m.Discovery)
 	m.relay.selfPorts = map[int]bool{}
@@ -84,6 +87,7 @@ func (m *Manager) kioskAddr(k Kiosk) (string, int) {
 }
 
 func (m *Manager) Reload(cfg Config) error {
+	m.syncLines(cfg)
 	m.relay.Reload()
 	m.mu.Lock()
 	old := m.ua
@@ -119,6 +123,10 @@ func (m *Manager) Reload(cfg Config) error {
 
 func (m *Manager) Close() {
 	m.relay.Goodbye()
+	m.lines.mu.Lock()
+	m.lines.on = false
+	m.lines.mu.Unlock()
+	m.syncLines(Config{})
 	m.mu.Lock()
 	ua := m.ua
 	m.ua = nil
@@ -583,6 +591,7 @@ func (m *Manager) Status() Status {
 		}
 		st.Calls = append(st.Calls, cs)
 	}
+	st.Calls = append(st.Calls, m.lineCallsLocked()...)
 	sort.Slice(st.Calls, func(i, j int) bool { return st.Calls[i].Seconds > st.Calls[j].Seconds })
 	return st
 }

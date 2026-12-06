@@ -186,6 +186,9 @@ func (r *Relay) Goodbye() {
 	if slug := r.Slug(); slug != "" {
 		d.Send(GatewayAnnouncement(r.store.Get().GatewayID, slug, Version, ip, 0))
 	}
+	for _, k := range r.linesSaid {
+		d.Send(IntercomAnnouncement(k.ID, k.Name, k.Version, k.Port, false, ip, 0))
+	}
 	for _, t := range r.tunnels() {
 		if port := t.portNow(); port != 0 {
 			d.Send(IntercomAnnouncement(t.id, t.name, t.version, port, t.tls, ip, 0))
@@ -209,6 +212,7 @@ func (r *Relay) AnnounceLoop() {
 		}
 		last = time.Now()
 		r.announceGateway()
+		r.announceLines()
 		for _, t := range r.tunnels() {
 			r.announce(t, relayRecordTTL)
 		}
@@ -290,8 +294,9 @@ func (t *tunnel) askAlive() {
 // announcements do not come back as a kiosk.
 func (r *Relay) Announces(id string) bool {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.intercoms[id] != nil
+	in := r.intercoms[id] != nil
+	r.mu.Unlock()
+	return in || r.isLine(id)
 }
 
 func (r *Relay) tunnels() []*tunnel {
@@ -340,6 +345,8 @@ func (r *Relay) Reload() {
 	for _, t := range drop {
 		t.end(fmt.Sprintf("port %d is outside the new range %d-%d", t.portNow(), min, max))
 	}
+	// The lines come or go with the setting at once.
+	go r.announceLines()
 }
 
 // listen opens a port for an intercom, the one it had before when it is free.

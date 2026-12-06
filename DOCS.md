@@ -26,6 +26,19 @@ Audio: allow **G.722** for the bridges' extensions in the PBX (in Asterisk
 `allow=g722,ulaw,alaw`) for wideband audio; the kiosks record and play at 16 kHz, as G.722 does. Without
 it the gateway uses G.711 (ulaw/alaw) at 8 kHz.
 
+## Calling out
+
+Under **Calling out** each **line** is an extra kiosk the kiosks and intercoms list, at home over
+mDNS and away from home through the relay. A call to it goes from the SIP account of the line's
+bridge to the line's number on the PBX; the PBX shows that account as the caller, and the caller's
+name as its display name. The number must be dialable from that account's context. A line takes no
+announcements and no video; turning it off or deleting it takes it off the lists again.
+
+Kiosk Satellite's call does not say whom it calls, so each line has two ports of its own, one
+plain and one with TLS. The gateway gives them out right after the relay's port range, from 2350
+with the default range, and a line keeps them; when the relay's range changes, the lines get new
+ports right after it. Up to 16 lines.
+
 ## Calls away from home (relay)
 
 With the gateway, the [Intercom Satellite](https://github.com/meiser79/intercom-satellite) Android

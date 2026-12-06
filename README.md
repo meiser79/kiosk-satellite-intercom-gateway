@@ -16,10 +16,11 @@ Asterisk ── SIP/RTP (G.722 or G.711) ──▶ Gateway ── HTTP + WebSock
 - Kiosks are found over mDNS (`_kiosk-satellite._tcp`) and assigned to a bridge from the list; a kiosk added that way is called at the address it announces now, so a new DHCP lease does not break it. Kiosks in other networks can still be entered by hand.
 - Configuration page: intercom key (input only, never sent back), PBX, kiosks on the network, bridges, a "Test" button per kiosk, status and log.
 - **Relay for calls away from home:** the [Intercom Satellite](https://github.com/meiser79/intercom-satellite) app for Android and the [Intercom Satellite Desktop App](https://github.com/meiser79/intercom-satellite-desktop) for Linux connect through Home Assistant (ingress, long-lived token) and then call the kiosks, and are called by them and by the bridges, over mobile data or any other network. No open port and no VPN; the gateway stands in for the intercom on the LAN. Setup in [DOCS.md](DOCS.md), design in [docs/Relay.md](docs/Relay.md).
+- **Calling out:** lines, extra kiosks the kiosks and intercoms can call, at home and through the relay; the gateway puts each call through to the line's number on the PBX, from a bridge's SIP account.
 - A Home Assistant app: the page opens through ingress, only HA administrators can change the settings, the configuration lives in `app_config`.
 
 ## Not included
-- Calls from a kiosk to SIP (outgoing calls)
+- Dialing any number from a kiosk: a kiosk calls only the numbers set up as lines
 - SIP over TCP or TLS
 - SRTP
 - IPv6 on the SIP side

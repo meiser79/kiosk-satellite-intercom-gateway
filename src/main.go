@@ -75,6 +75,12 @@ func main() {
 		mgr.SetDiscovery(disc)
 		defer disc.Close()
 	}
+	cert, certErr := selfSigned()
+	if certErr == nil {
+		mgr.ServeLines(&cert)
+	} else {
+		mgr.ServeLines(nil)
+	}
 	if err := mgr.Reload(store.Get()); err != nil {
 		log.Printf("start: %v", err)
 	}
@@ -85,7 +91,7 @@ func main() {
 		log.Printf("signal listener on :%d", sigPort)
 		log.Fatal(http.ListenAndServe(":"+strconv.Itoa(sigPort), sig))
 	}()
-	if cert, err := selfSigned(); err == nil {
+	if certErr == nil {
 		go func() {
 			srv := &http.Server{Addr: ":" + strconv.Itoa(sigTLSPort), Handler: sig,
 				TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}

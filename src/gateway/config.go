@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -55,12 +56,31 @@ type RelayConfig struct {
 	PortMax int `json:"port_max"`
 }
 
+// Line is a kiosk the gateway offers for calling out (lines.go): the kiosks
+// and intercoms call it like any kiosk, and the gateway puts the call through
+// to Number on the PBX, from the account of the bridge with the ID Bridge.
+// It is reached at Port, or Port+1 with TLS.
+type Line struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+	Bridge  string `json:"bridge"`
+	Number  string `json:"number"`
+	Port    int    `json:"port"`
+}
+
+const maxLines = 16
+
+// ownPorts are the gateway's own intercom ports (main.go), which no line gets.
+var ownPorts = map[int]bool{2325: true, 2326: true}
+
 type Config struct {
 	GatewayID      string      `json:"gateway_id"`
 	IntercomKey    string      `json:"intercom_key,omitempty"`
 	IntercomKeySet bool        `json:"intercom_key_set,omitempty"`
 	SIP            SIPConfig   `json:"sip"`
 	Relay          RelayConfig `json:"relay"`
+	Lines          []Line      `json:"lines"`
 	Bridges        []Bridge    `json:"bridges"`
 }
 
@@ -126,6 +146,7 @@ func (c *Config) normalize() {
 	}
 	c.IntercomKey = strings.TrimSpace(c.IntercomKey)
 	c.IntercomKeySet = false
+	c.normalizeLines()
 	sort.SliceStable(c.Bridges, func(i, j int) bool { return sortKey(c.Bridges[i].Name) < sortKey(c.Bridges[j].Name) })
 	for i := range c.Bridges {
 		b := &c.Bridges[i]
@@ -192,6 +213,89 @@ func (c Config) validate() error {
 			}
 		}
 	}
+	return c.validateLines()
+}
+
+// numberRE is what a line may dial: digits, *, # and the letters of a named
+// extension, nothing that would change the SIP URI.
+var numberRE = regexp.MustCompile(`^[0-9A-Za-z*#+_.-]{1,32}$`)
+
+func (c *Config) normalizeLines() {
+	used := map[int]bool{}
+	for i := range c.Lines {
+		l := &c.Lines[i]
+		l.Name = strings.TrimSpace(l.Name)
+		l.Number = strings.TrimSpace(l.Number)
+		if l.ID == "" {
+			l.ID = randHex(4)
+		}
+		if l.Port != 0 {
+			used[l.Port], used[l.Port+1] = true, true
+		}
+	}
+	// A new line gets the first free pair of ports right after the relay's
+	// range; a line keeps its ports, so the kiosks find it where they did,
+	// until that range changes (Store.Update).
+	for i := range c.Lines {
+		l := &c.Lines[i]
+		for p := c.Relay.PortMax + 1; l.Port == 0 && p < 65535; p += 2 {
+			if !used[p] && !used[p+1] && !ownPorts[p] && !ownPorts[p+1] && !c.inRelayRange(p) && !c.inRelayRange(p+1) {
+				l.Port = p
+				used[p], used[p+1] = true, true
+			}
+		}
+	}
+	sort.SliceStable(c.Lines, func(i, j int) bool { return sortKey(c.Lines[i].Name) < sortKey(c.Lines[j].Name) })
+}
+
+func (c Config) inRelayRange(p int) bool { return p >= c.Relay.PortMin && p <= c.Relay.PortMax }
+
+func (c Config) validateLines() error {
+	if len(c.Lines) > maxLines {
+		return fmt.Errorf("at most %d lines", maxLines)
+	}
+	names, ports := map[string]bool{}, map[int]string{}
+	for _, l := range c.Lines {
+		if l.Name == "" {
+			return errors.New("a line has no name")
+		}
+		if names[sortKey(l.Name)] {
+			return fmt.Errorf("line %q: the name is used twice", l.Name)
+		}
+		names[sortKey(l.Name)] = true
+		if l.Port < 1024 || l.Port > 65534 {
+			return fmt.Errorf("line %q: port %d is outside 1024 to 65534", l.Name, l.Port)
+		}
+		for _, p := range []int{l.Port, l.Port + 1} {
+			if c.inRelayRange(p) {
+				return fmt.Errorf("line %q: port %d is in the relay's port range", l.Name, p)
+			}
+			if ownPorts[p] {
+				return fmt.Errorf("line %q: port %d is the gateway's own", l.Name, p)
+			}
+			if other, ok := ports[p]; ok {
+				return fmt.Errorf("lines %q and %q: port %d is used twice", other, l.Name, p)
+			}
+			ports[p] = l.Name
+		}
+		if !l.Enabled {
+			continue
+		}
+		var br *Bridge
+		for i := range c.Bridges {
+			if c.Bridges[i].ID == l.Bridge {
+				br = &c.Bridges[i]
+			}
+		}
+		switch {
+		case br == nil:
+			return fmt.Errorf("line %q: choose the bridge whose SIP account places the call", l.Name)
+		case !br.Enabled:
+			return fmt.Errorf("line %q: bridge %q is not enabled", l.Name, br.Name)
+		case !numberRE.MatchString(l.Number):
+			return fmt.Errorf("line %q: the number is missing or has characters a dial string cannot take", l.Name)
+		}
+	}
 	return nil
 }
 
@@ -248,6 +352,13 @@ func (s *Store) Update(in Config) (Config, error) {
 	defer s.mu.Unlock()
 	in.GatewayID = s.cfg.GatewayID
 	in.normalize()
+	if in.Relay != s.cfg.Relay {
+		// The lines follow the relay's range: they get new ports right after it.
+		for i := range in.Lines {
+			in.Lines[i].Port = 0
+		}
+		in.normalizeLines()
+	}
 	if in.IntercomKey == "" {
 		in.IntercomKey = s.cfg.IntercomKey
 	}
