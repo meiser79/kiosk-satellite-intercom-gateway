@@ -464,3 +464,34 @@ func TestAudioFollowsANewSource(t *testing.T) {
 	pbx.send("BYE", "call-w@pbx", 2, toTag, nil)
 	pbx.wait(200, 3*time.Second)
 }
+
+// The status page asks for the status all along a call, while the kiosks are
+// rung and answer: run with -race, this must not race with the call.
+func TestStatusDuringACall(t *testing.T) {
+	mgr, pbx := setup(t, testKey, newFakeKiosk(t, testKey, "decline"), newFakeKiosk(t, testKey, "answer"))
+	stop := make(chan struct{})
+	polled := make(chan int)
+	go func() {
+		n := 0
+		for {
+			select {
+			case <-stop:
+				polled <- n
+				return
+			default:
+			}
+			for _, c := range mgr.Status().Calls {
+				n += len(c.Kiosks)
+			}
+		}
+	}()
+	pbx.invite("call-s@pbx")
+	ok := pbx.wait(200, 8*time.Second)
+	pbx.send("ACK", "call-s@pbx", 1, param(ok.get("to"), "tag"), nil)
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	if n := <-polled; n == 0 {
+		t.Fatal("the status never showed the call's kiosks")
+	}
+	pbx.send("BYE", "call-s@pbx", 2, param(ok.get("to"), "tag"), nil)
+}

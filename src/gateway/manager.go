@@ -157,9 +157,11 @@ type leg struct {
 	id     string
 	kiosk  Kiosk
 	info   *kioskInfo
-	status string
+	status string // written under run.mu, which the status page reads it under
 	run    *callRun
 }
+
+func (l *leg) setStatus(s string) { l.run.mu.Lock(); l.status = s; l.run.mu.Unlock() }
 
 type legEvent struct {
 	leg    *leg
@@ -176,7 +178,7 @@ type callRun struct {
 	legs   []*leg
 	since  time.Time
 
-	mu    sync.Mutex
+	mu    sync.Mutex // guards state and the legs' status
 	state string
 }
 
@@ -202,6 +204,10 @@ func (m *Manager) onInvite(c *SIPCall) {
 		return
 	}
 	r := &callRun{m: m, c: c, br: *br, cfg: cfg, ic: ic, events: make(chan legEvent, 32), since: time.Now(), state: "calling"}
+	// The legs are there before the status page can see the run.
+	for _, k := range r.br.Kiosks {
+		r.legs = append(r.legs, &leg{id: randHex(8), kiosk: k, run: r})
+	}
 	m.mu.Lock()
 	m.runs[r] = struct{}{}
 	m.mu.Unlock()
@@ -229,9 +235,6 @@ func routeIP(host string, port int) string {
 // caller hears it ring as soon as the first kiosk rings, not only once the
 // slowest one has answered or failed.
 func (r *callRun) inviteLegs(kind string) {
-	for _, k := range r.br.Kiosks {
-		r.legs = append(r.legs, &leg{id: randHex(8), kiosk: k, run: r})
-	}
 	r.m.mu.Lock()
 	for _, l := range r.legs {
 		r.m.legs[l.id] = l
@@ -250,20 +253,20 @@ func (r *callRun) inviteLegs(kind string) {
 			}
 			info, err := r.ic.probe(ctx, host, admin)
 			if err != nil {
-				l.status = "unreachable"
+				l.setStatus("unreachable")
 				log.Printf("call %s: %s: %v", r.c.callID, l.kiosk.Name, err)
 				return
 			}
 			l.info = info
 			if why := r.ic.check(info); why != "" {
-				l.status = why
+				l.setStatus(why)
 				return
 			}
 			port := r.m.sigPort
 			if info.CallTLS {
 				port = r.m.sigTLSPort
 			}
-			l.status = r.ic.invite(ctx, info, l.id, kind, routeIP(info.Host, info.CallPort), port, r.c.CallerLabel())
+			l.setStatus(r.ic.invite(ctx, info, l.id, kind, routeIP(info.Host, info.CallPort), port, r.c.CallerLabel()))
 			if kind == "call" && (l.status == "ringing" || l.status == "auto") {
 				r.c.Ringing()
 				r.setState("ringing")
@@ -392,7 +395,7 @@ func (r *callRun) waitAnswer(active []*leg) *leg {
 				return ev.leg
 			case "decline", "missed":
 				delete(pending, ev.leg)
-				ev.leg.status = ev.action
+				ev.leg.setStatus(ev.action)
 				declined = declined || ev.action == "decline"
 				if len(pending) == 0 {
 					if declined {
@@ -594,10 +597,10 @@ func (m *Manager) Status() Status {
 	for r := range m.runs {
 		r.mu.Lock()
 		cs := CallStatus{Bridge: r.br.Name, From: r.c.From(), State: r.state, Seconds: int(time.Since(r.since).Seconds())}
-		r.mu.Unlock()
 		for _, l := range r.legs {
 			cs.Kiosks = append(cs.Kiosks, fmt.Sprintf("%s (%s)", l.kiosk.Name, l.status))
 		}
+		r.mu.Unlock()
 		st.Calls = append(st.Calls, cs)
 	}
 	st.Calls = append(st.Calls, m.lineCallsLocked()...)
