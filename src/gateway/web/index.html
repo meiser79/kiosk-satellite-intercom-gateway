@@ -7,7 +7,8 @@ body{font:14px system-ui,sans-serif;margin:0;padding:16px;max-width:1000px;margi
 h1{font-size:20px;display:flex;align-items:center;gap:6px}
 button.back{border:0;background:transparent;font-size:22px;line-height:1;padding:4px 8px;margin-left:-8px;border-radius:50%}
 button.back:hover{background:#8882}h2{font-size:15px;margin:24px 0 8px;display:flex;align-items:center;gap:8px}
-h2 .grow{flex:1}
+h1 .grow,h2 .grow{flex:1}
+h1 button.primary{font-size:14px}
 fieldset{border:1px solid var(--b);border-radius:8px;margin:8px 0;padding:10px 12px}
 label{display:block;margin:6px 0;font-size:12px;opacity:.8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 input,select{font:inherit;padding:5px 7px;border:1px solid var(--b);border-radius:6px;background:transparent;color:inherit;width:100%;box-sizing:border-box}
@@ -50,10 +51,13 @@ table.lines td{padding:3px 4px;vertical-align:middle}
 table.lines td.ports{white-space:nowrap;font-size:12px;opacity:.65}
 table.lines td:last-child{width:1%}
 </style></head><body>
-<h1><button class="back" onclick="goBack()" title="Back" aria-label="Back">&#8592;</button>Kiosk Satellite Intercom Gateway</h1>
+<h1><button class="back" onclick="goBack()" title="Back" aria-label="Back">&#8592;</button><span class="grow">Kiosk Satellite Intercom Gateway</span><button class="primary" onclick="save()">Save</button></h1>
 <div id="msg"></div>
 
-<h2><span class="grow">Intercom</span><button class="primary" onclick="save()">Save</button></h2>
+<h2>Status</h2>
+<fieldset id="status"></fieldset>
+
+<h2>Intercom</h2>
 <fieldset>
  <label>Intercom key (same as on the kiosks) <span id="keyState" class="pill"></span></label>
  <input id="key" type="password" autocomplete="off" placeholder="Paste key – leave empty to keep the stored one" oninput="dirty()">
@@ -110,8 +114,6 @@ table.lines td:last-child{width:1%}
  <p class="muted">An import fills in the form from an exported file; nothing changes until you press Save. Secrets missing from the file keep the stored ones (a bridge's password stays with that bridge).</p>
 </fieldset>
 
-<h2>Status</h2>
-<div id="status"></div>
 <h2>Log</h2>
 <pre id="log"></pre>
 
@@ -355,8 +357,8 @@ async function poll(){
   try{
     const s=await (await fetch('api/status')).json();
     let h=s.accounts.map(a=>`<div>${esc(a.bridge)} (${esc(a.user)}): <b class="${a.state=='registered'?'ok':a.state=='error'?'err':'warn'}">${esc(a.state)}</b> ${esc(a.detail)}</div>`).join('');
-    h+=s.calls.map(c=>`<div>📞 ${esc(c.bridge)} ← ${esc(c.from)}: ${esc(c.state)}, ${c.seconds}s${(c.kiosks||[]).length?' – '+esc(c.kiosks.join(', ')):''}</div>`).join('');
-    $('status').innerHTML=h||'<i>no active accounts</i>';
+    h+=s.calls.map(c=>`<div>📞 ${esc(c.from)} → ${esc(c.bridge)}: ${esc(c.state)}, ${c.seconds}s${(c.kiosks||[]).length?' – '+esc(c.kiosks.join(', ')):''}</div>`).join('');
+    $('status').innerHTML=h||'<span class="muted">No bridge is on.</span>';
     $('log').textContent=await (await fetch('api/logs')).text();
     if(cfg){
       await loadFound();
