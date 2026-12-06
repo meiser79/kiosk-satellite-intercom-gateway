@@ -25,6 +25,12 @@ var (
 	errRetain = errors.New("too much unacknowledged data")
 )
 
+// closedStream is a stream that ended while the tunnel waited, and why.
+type closedStream struct {
+	s      *stream
+	reason string
+}
+
 // resumeReq is a new connection of the intercom for its tunnel.
 type resumeReq struct {
 	conn *websocket.Conn
@@ -218,9 +224,36 @@ func (t *tunnel) adopt(req *resumeReq) {
 			}
 		}
 	}
+	// Streams that ended meanwhile: what the intercom did not get, then their
+	// close. One it no longer knows is just forgotten.
+	for id, c := range t.closing {
+		n, known := req.got[id]
+		if known && err == nil {
+			t.retained -= c.s.trim(n)
+			for _, k := range c.s.keep {
+				if err == nil {
+					err = t.write(websocket.BinaryMessage, dataFrame(id, k))
+					resent += len(k)
+				}
+			}
+			if err == nil {
+				err = t.write(websocket.BinaryMessage, closeFrame(id, c.reason))
+			}
+		}
+		if !known || err == nil {
+			t.retained -= c.s.trim(^uint64(0))
+			delete(t.closing, id)
+		}
+	}
 	t.wmu.Unlock()
 	log.Printf("relay: intercom %q came back from %s, %d streams carried over, %d bytes sent again",
 		t.name, req.addr, len(streams), resent)
+}
+
+func closeFrame(id uint32, reason string) []byte {
+	b := dataFrame(id, []byte(reason))
+	b[0] = frameClose
+	return b
 }
 
 func dataFrame(id uint32, payload []byte) []byte {

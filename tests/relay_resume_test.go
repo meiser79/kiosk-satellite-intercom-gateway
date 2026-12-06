@@ -246,3 +246,51 @@ func TestRelayResumesAKiosksCall(t *testing.T) {
 		t.Fatalf("kiosk got %q, %v", buf[:n], err)
 	}
 }
+
+// A kiosk that answers and closes while the tunnel waits for the intercom:
+// after the resume the intercom gets the answer and then the close.
+func TestRelayResumeKeepsAKiosksLastBytes(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		b := make([]byte, 1)
+		if _, err := c.Read(b); err == nil {
+			time.Sleep(500 * time.Millisecond) // the tunnel breaks meanwhile
+			c.Write([]byte("last words"))
+		}
+		c.Close()
+	}()
+	host, ps, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(ps)
+	url, relay := relayGatewayRelay(t, host, port, 0, 0)
+	relay.SetResume(5 * time.Second)
+	p, welcome := dialResume(t, url, "", nil)
+	openEcho(t, p, host, port)
+	p.send(tData, 1, "x")
+	time.Sleep(100 * time.Millisecond)
+	p.broken()
+	time.Sleep(time.Second) // the kiosk has answered and closed
+
+	q, back := dialResume(t, url, welcome["session"].(string), map[string]uint64{"1": 0})
+	if back["resumed"] != true {
+		t.Fatalf("welcome on resume: %v", back)
+	}
+	q.readData(1, "last words")
+	for {
+		kind, id, _ := q.frame()
+		if kind == tAck {
+			continue
+		}
+		if kind != tClose || id != 1 {
+			t.Fatalf("frame %d for stream %d, want the close of stream 1", kind, id)
+		}
+		break
+	}
+}

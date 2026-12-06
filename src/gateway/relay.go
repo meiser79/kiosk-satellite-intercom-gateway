@@ -76,6 +76,9 @@ const (
 	// relayStall is how long a kiosk may take nothing from its stream before
 	// that stream alone is closed; the tunnel and the other streams go on.
 	relayStall = 3 * time.Second
+	// relayKioskBuffer is the send buffer toward a kiosk: some seconds of a
+	// call's audio and video, so a kiosk that takes nothing is noticed soon.
+	relayKioskBuffer = 128 << 10
 	// relayAsk is how long an intercom heard on the home network has to
 	// answer a ping through its tunnel. One that answers keeps the tunnel: it
 	// takes the relay for a reason, e.g. its traffic goes over mobile data
@@ -429,11 +432,14 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 // ---- one intercom's tunnel ----------------------------------------------------
 
 type tunnel struct {
-	relay             *Relay
-	wmu               sync.Mutex      // one writer at a time; guards conn, the streams' kept bytes and retained
-	conn              *websocket.Conn // the intercom's connection, nil while the tunnel waits for it
-	retained          int64           // sent bytes kept for resending, all streams
-	session           string          // the secret to resume the tunnel with
+	relay    *Relay
+	wmu      sync.Mutex      // one writer at a time; guards conn, the streams' kept bytes and retained
+	conn     *websocket.Conn // the intercom's connection, nil while the tunnel waits for it
+	retained int64           // sent bytes kept for resending, all streams
+	// Under wmu: streams that ended while the tunnel waited for the intercom,
+	// with their unacknowledged bytes; the resume sends both (relayresume.go).
+	closing           map[uint32]closedStream
+	session           string // the secret to resume the tunnel with
 	id, name, version string
 	tls               bool
 	user, addr        string
@@ -772,6 +778,23 @@ func (t *tunnel) data(id uint32, b []byte) {
 			t.ack(id, s)
 		}
 	}
+	if b == nil {
+		// The intercom's close, after what is still queued: it is no sign of a
+		// kiosk that does not keep up, and waits its turn without holding up
+		// the tunnel.
+		select {
+		case s.in <- nil:
+		case <-s.done:
+		default:
+			go func() {
+				select {
+				case s.in <- nil:
+				case <-s.done:
+				}
+			}()
+		}
+		return
+	}
 	if s.pending.Add(int64(len(b))) <= relayQueue {
 		select {
 		case s.in <- b:
@@ -882,6 +905,12 @@ func (t *tunnel) dial(id uint32, s *stream, addr string, askAt int) {
 // gateway's streams it first waits for the intercom to reach its server, so
 // the kiosk's first bytes are not sent before the intercom can take them.
 func (t *tunnel) pipe(id uint32, s *stream, c net.Conn) {
+	// A fixed send buffer: otherwise the kernel grows it to megabytes, and a
+	// kiosk that stopped reading takes that much before a write waits, long
+	// past relayStall.
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetWriteBuffer(relayKioskBuffer)
+	}
 	go func() { // intercom → kiosk
 		for {
 			select {
@@ -967,9 +996,18 @@ func (t *tunnel) drop(id uint32, s *stream, reason string) {
 		}
 		t.mu.Unlock()
 		t.wmu.Lock()
+		defer t.wmu.Unlock()
+		err := t.write(websocket.BinaryMessage, closeFrame(id, reason))
+		if err != nil && !t.ending.Load() {
+			// The tunnel waits for the intercom, or just broke: the stream's
+			// unacknowledged bytes and its close go out when it comes back.
+			if t.closing == nil {
+				t.closing = map[uint32]closedStream{}
+			}
+			t.closing[id] = closedStream{s, reason}
+			return
+		}
 		t.retained -= s.trim(^uint64(0))
-		t.wmu.Unlock()
-		_ = t.send(frameClose, id, []byte(reason))
 	})
 }
 
