@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +29,8 @@ type Manager struct {
 	cfg       Config
 	ic        *icClient
 	ua        *SIPUA
+	uaSIP     SIPConfig // what ua was started with, to tell whether a new
+	uaAccts   []acctCfg // configuration needs a new one
 	ver       Verifier
 	legs      map[string]*leg
 	runs      map[*callRun]struct{}
@@ -86,28 +89,34 @@ func (m *Manager) kioskAddr(k Kiosk) (string, int) {
 	return k.Host, k.Port
 }
 
+// Reload applies a saved configuration. The SIP side starts anew, and the
+// accounts register again, only when the PBX settings or the enabled bridges'
+// accounts changed; any other change leaves it, and its calls, as they are.
 func (m *Manager) Reload(cfg Config) error {
 	m.syncLines(cfg)
 	m.relay.Reload()
-	m.mu.Lock()
-	old := m.ua
-	m.ua = nil
-	m.mu.Unlock()
-	if old != nil {
-		old.Close()
-	}
-	m.mu.Lock()
-	m.cfg = cfg
-	m.ic = newICClient(cfg.IntercomKey, cfg.GatewayID, gatewayName)
-	m.reg = map[string]regStatus{}
-	m.mu.Unlock()
-
 	var accts []acctCfg
 	for _, b := range cfg.Bridges {
 		if b.Enabled && b.User != "" {
 			accts = append(accts, acctCfg{User: b.User, AuthUser: b.AuthUser, Password: b.Password})
 		}
 	}
+	m.mu.Lock()
+	keep := m.ua != nil && m.uaSIP == cfg.SIP && slices.Equal(m.uaAccts, accts)
+	m.cfg = cfg
+	m.ic = newICClient(cfg.IntercomKey, cfg.GatewayID, gatewayName)
+	if keep {
+		m.mu.Unlock()
+		return nil
+	}
+	old := m.ua
+	m.ua, m.uaSIP, m.uaAccts = nil, SIPConfig{}, nil
+	m.reg = map[string]regStatus{}
+	m.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+
 	if len(accts) == 0 || cfg.SIP.Server == "" {
 		return nil
 	}
@@ -116,7 +125,7 @@ func (m *Manager) Reload(cfg Config) error {
 		return err
 	}
 	m.mu.Lock()
-	m.ua = ua
+	m.ua, m.uaSIP, m.uaAccts = ua, cfg.SIP, accts
 	m.mu.Unlock()
 	return nil
 }
