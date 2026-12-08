@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"ks-intercom-gateway/src/gateway"
+	"intercom-gateway/src/gateway"
 )
 
 func TestCallerLabel(t *testing.T) {

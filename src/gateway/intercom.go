@@ -188,7 +188,7 @@ func (c *icClient) invite(ctx context.Context, info *kioskInfo, callID, kind, se
 	}
 	from := map[string]any{
 		"id": c.selfID, "name": callerName, "address": selfAddr, "port": selfPort,
-		"version": "ks-intercom-gateway/" + Version, "tls": info.CallTLS,
+		"version": "intercom-gateway/" + Version, "tls": info.CallTLS,
 	}
 	code, out, err := c.post(ctx, info.baseURL()+"/api/intercom/call", callID,
 		map[string]any{"call": callID, "kind": kind, "from": from})

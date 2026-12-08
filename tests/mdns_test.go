@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"ks-intercom-gateway/src/gateway"
+	"intercom-gateway/src/gateway"
 )
 
 const kioskService = "_kiosk-satellite._tcp.local"
@@ -189,8 +189,8 @@ func TestDiscoveryRelayHooks(t *testing.T) {
 // The gateway announces itself with the HA app's slug, and a query for its
 // service reaches the relay so it answers at once.
 func TestGatewayAnnouncement(t *testing.T) {
-	b := gateway.GatewayAnnouncement("g1", "fbee05c1_ks_intercom_gateway", "0.1.6", net.ParseIP("192.168.1.10"), 120)
-	for _, want := range []string{"_ks-intercom-gw", "slug=fbee05c1_ks_intercom_gateway", "id=g1"} {
+	b := gateway.GatewayAnnouncement("g1", "fbee05c1_intercom_gateway", "0.1.6", net.ParseIP("192.168.1.10"), 120)
+	for _, want := range []string{"_intercom-gw", "slug=fbee05c1_intercom_gateway", "id=g1"} {
 		if !strings.Contains(string(b), want) {
 			t.Fatalf("announcement lacks %q", want)
 		}
@@ -198,7 +198,7 @@ func TestGatewayAnnouncement(t *testing.T) {
 	d := gateway.NewDiscovery()
 	asked := 0
 	d.SetRelayHooks(func() { asked++ }, func(string) bool { return false }, nil, nil)
-	query := dnsName([]byte{0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}, "_ks-intercom-gw._tcp.local")
+	query := dnsName([]byte{0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}, "_intercom-gw._tcp.local")
 	d.HandlePacket(append(query, 0, 12, 0, 1), from("192.168.1.20"))
 	if asked != 1 {
 		t.Fatalf("relay asked %d times, want 1", asked)

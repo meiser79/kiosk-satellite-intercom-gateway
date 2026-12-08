@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"ks-intercom-gateway/src/audio"
-	"ks-intercom-gateway/src/gateway"
+	"intercom-gateway/src/audio"
+	"intercom-gateway/src/gateway"
 )
 
 const testKey = "test-intercom-key"

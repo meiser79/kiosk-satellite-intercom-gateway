@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"ks-intercom-gateway/src/gateway"
+	"intercom-gateway/src/gateway"
 )
 
 // Computed with Python's hmac/hashlib/base64 from the algorithm in auth.dart:

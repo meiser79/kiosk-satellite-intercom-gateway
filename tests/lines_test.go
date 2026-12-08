@@ -16,7 +16,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"ks-intercom-gateway/src/gateway"
+	"intercom-gateway/src/gateway"
 )
 
 // setupLine starts a gateway with one line, "Mama", calling ext from the

@@ -351,7 +351,7 @@ func (ua *SIPUA) buildOptions(ch sipChallenge) *sipMsg {
 	m.add("call-id", randHex(8)+"@"+ua.localIP)
 	m.add("cseq", "1 OPTIONS")
 	m.add("contact", ua.contact(user))
-	m.add("user-agent", "ks-intercom-gateway/"+Version)
+	m.add("user-agent", "intercom-gateway/"+Version)
 	if ch.value != "" {
 		if val, err := digestAuth(ch.value, "OPTIONS", m.ruri, ua.pingAcct.authUser(), ua.pingAcct.Password, ch.nc); err == nil {
 			name := "authorization"
@@ -438,7 +438,7 @@ func (a *sipAccount) buildRegister(expires int, authName, authVal string) *sipMs
 	m.add("cseq", fmt.Sprintf("%d REGISTER", a.cseq))
 	m.add("contact", ua.contact(a.cfg.User))
 	m.add("expires", strconv.Itoa(expires))
-	m.add("user-agent", "ks-intercom-gateway/"+Version)
+	m.add("user-agent", "intercom-gateway/"+Version)
 	if authName != "" {
 		m.add(authName, authVal)
 	}
@@ -525,7 +525,7 @@ func (ua *SIPUA) buildResponse(req *sipMsg, code int, reason, toTag string) *sip
 	r.add("to", to)
 	r.add("call-id", req.get("call-id"))
 	r.add("cseq", req.get("cseq"))
-	r.add("server", "ks-intercom-gateway/"+Version)
+	r.add("server", "intercom-gateway/"+Version)
 	return r
 }
 
@@ -827,7 +827,7 @@ func (c *SIPCall) sendBye() {
 	m.add("to", c.req.get("from"))
 	m.add("call-id", c.callID)
 	m.add("cseq", "101 BYE")
-	m.add("user-agent", "ks-intercom-gateway/"+Version)
+	m.add("user-agent", "intercom-gateway/"+Version)
 	ua.wg.Add(1)
 	go func() {
 		defer ua.wg.Done()

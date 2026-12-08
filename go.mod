@@ -1,4 +1,4 @@
-module ks-intercom-gateway
+module intercom-gateway
 
 go 1.22
 

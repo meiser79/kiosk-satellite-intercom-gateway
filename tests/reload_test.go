@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"ks-intercom-gateway/src/gateway"
+	"intercom-gateway/src/gateway"
 )
 
 // Saving a change that has nothing to do with the PBX, such as a line, keeps

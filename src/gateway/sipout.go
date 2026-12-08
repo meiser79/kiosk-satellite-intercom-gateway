@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"ks-intercom-gateway/src/audio"
+	"intercom-gateway/src/audio"
 )
 
 // Outgoing calls: the gateway calls an extension on the PBX from a bridge's
@@ -111,7 +111,7 @@ func quoteDisplay(s string) string {
 // offerSDP offers G.722 for 16 kHz audio like the intercoms' and G.711 for
 // a PBX or phone without it.
 func offerSDP(ip string, port int, sess, ver uint32) []byte {
-	return []byte(fmt.Sprintf("v=0\r\no=- %d %d IN IP4 %s\r\ns=ks-intercom-gateway\r\nc=IN IP4 %s\r\nt=0 0\r\n"+
+	return []byte(fmt.Sprintf("v=0\r\no=- %d %d IN IP4 %s\r\ns=intercom-gateway\r\nc=IN IP4 %s\r\nt=0 0\r\n"+
 		"m=audio %d RTP/AVP %d %d %d\r\na=rtpmap:%d G722/8000\r\na=rtpmap:%d PCMA/8000\r\na=rtpmap:%d PCMU/8000\r\n"+
 		"a=ptime:20\r\na=sendrecv\r\n",
 		sess, ver, ip, ip, port, audio.G722, audio.PCMA, audio.PCMU, audio.G722, audio.PCMA, audio.PCMU))
@@ -128,7 +128,7 @@ func (c *SIPOutCall) buildInvite(authName, authVal string) *sipMsg {
 	m.add("cseq", fmt.Sprintf("%d INVITE", c.cseq))
 	m.add("contact", ua.contact(c.acct.cfg.User))
 	m.add("allow", "INVITE, ACK, CANCEL, BYE, OPTIONS")
-	m.add("user-agent", "ks-intercom-gateway/"+Version)
+	m.add("user-agent", "intercom-gateway/"+Version)
 	if authName != "" {
 		m.add(authName, authVal)
 	}
@@ -288,7 +288,7 @@ func (c *SIPOutCall) sendCancel(inv *sipMsg) {
 	m.add("to", inv.get("to"))
 	m.add("call-id", c.callID)
 	m.add("cseq", strings.Fields(inv.get("cseq"))[0]+" CANCEL")
-	m.add("user-agent", "ks-intercom-gateway/"+Version)
+	m.add("user-agent", "intercom-gateway/"+Version)
 	c.ua.send(m.bytes(), c.ua.pbxAddr())
 }
 
@@ -357,7 +357,7 @@ func (c *SIPOutCall) inDialog(method string, cseq int) *sipMsg {
 	m.add("to", c.toHdr)
 	m.add("call-id", c.callID)
 	m.add("cseq", fmt.Sprintf("%d %s", cseq, method))
-	m.add("user-agent", "ks-intercom-gateway/"+Version)
+	m.add("user-agent", "intercom-gateway/"+Version)
 	return m
 }
 

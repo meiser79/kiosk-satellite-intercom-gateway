@@ -121,7 +121,7 @@ func (m *Manager) lineIdentity(w http.ResponseWriter, req *http.Request, lineID 
 		port++
 	}
 	writeLineJSON(w, http.StatusOK, map[string]any{
-		"id": LineID(cfg.GatewayID, l.ID), "name": l.Name, "version": "ks-intercom-gateway/" + Version,
+		"id": LineID(cfg.GatewayID, l.ID), "name": l.Name, "version": "intercom-gateway/" + Version,
 		"enabled": true, "key": KeyFingerprint(cfg.IntercomKey), "dnd": false, "video": false,
 		"endpoint": map[string]any{"port": port, "tls": tls},
 	})

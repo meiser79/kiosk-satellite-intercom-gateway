@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"testing"
 
-	"ks-intercom-gateway/src/audio"
+	"intercom-gateway/src/audio"
 )
 
 // Reference values from ITU-T G.711.

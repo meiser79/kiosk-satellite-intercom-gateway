@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"ks-intercom-gateway/src/audio"
+	"intercom-gateway/src/audio"
 )
 
 // ---- RTP session -------------------------------------------------------

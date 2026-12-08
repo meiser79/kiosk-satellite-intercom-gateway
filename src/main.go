@@ -1,4 +1,4 @@
-// Command ks-intercom-gateway rings Kiosk Satellite intercoms when a SIP
+// Command intercom-gateway rings Kiosk Satellite intercoms when a SIP
 // account on an Asterisk PBX is called.
 package main
 
@@ -20,7 +20,7 @@ import (
 	"syscall"
 	"time"
 
-	"ks-intercom-gateway/src/gateway"
+	"intercom-gateway/src/gateway"
 )
 
 // The HA app's fixed places: the configuration in app_config, the UI on
@@ -39,7 +39,7 @@ func selfSigned() (tls.Certificate, error) {
 	}
 	tpl := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		Subject:      pkix.Name{CommonName: "ks-intercom-gateway"},
+		Subject:      pkix.Name{CommonName: "intercom-gateway"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(10 * 365 * 24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
@@ -103,7 +103,7 @@ func main() {
 
 	srv := &http.Server{Addr: uiAddr, Handler: gateway.IngressOnly(gateway.NewUI(store, mgr, logs)), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
-		log.Printf("ks-intercom-gateway %s, UI on %s, config in %s", gateway.Version, uiAddr, configDir)
+		log.Printf("intercom-gateway %s, UI on %s, config in %s", gateway.Version, uiAddr, configDir)
 		if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 			log.Fatal(err)
 		}

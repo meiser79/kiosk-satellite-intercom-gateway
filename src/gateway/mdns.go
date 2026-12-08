@@ -27,7 +27,7 @@ import (
 
 const (
 	mdnsService     = "_kiosk-satellite._tcp.local"
-	gatewayService  = "_ks-intercom-gw._tcp.local" // the gateway itself, for the app's relay
+	gatewayService  = "_intercom-gw._tcp.local" // the gateway itself, for the app's relay
 	mdnsQueryEvery  = 30 * time.Second
 	mdnsForgetAfter = 100 * time.Second // three announcements missed
 )
@@ -243,7 +243,7 @@ func (d *Discovery) HandlePacket(p []byte, src *net.UDPAddr) {
 		return
 	}
 	kiosks := bytes.Contains(p, []byte("_kiosk-satellite"))
-	if p[2]&0x80 == 0 && (kiosks || bytes.Contains(p, []byte("_ks-intercom-gw"))) {
+	if p[2]&0x80 == 0 && (kiosks || bytes.Contains(p, []byte("_intercom-gw"))) {
 		d.mu.Lock()
 		f := d.onQuery
 		d.mu.Unlock()

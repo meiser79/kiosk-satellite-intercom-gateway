@@ -106,7 +106,7 @@ func NewUI(store *Store, mgr *Manager, logs *LogBuffer) http.Handler {
 			return
 		}
 		secrets := r.URL.Query().Get("secrets") == "1"
-		name := "ks-intercom-gateway-config-" + time.Now().Format("2006-01-02") + ".json"
+		name := "intercom-gateway-config-" + time.Now().Format("2006-01-02") + ".json"
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 		w.Header().Set("Cache-Control", "no-store")

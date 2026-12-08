@@ -1,4 +1,4 @@
-# Kiosk Satellite Intercom Gateway
+# Intercom Gateway for Kiosk Satellite
 
 Open **Intercom Gateway** in the sidebar (ingress). There you enter:
 
@@ -104,4 +104,4 @@ kiosks are reached directly.* when it pauses.
 | The connection to the gateway failed. | That the gateway is up to date. |
 | Connected, but drops every minute | `proxy_read_timeout` in your reverse proxy (see above). |
 
-How the relay works is described in [docs/Relay.md](https://github.com/meiser79/kiosk-satellite-intercom-gateway/blob/main/docs/Relay.md).
+How the relay works is described in [docs/Relay.md](https://github.com/meiser79/intercom-gateway/blob/main/docs/Relay.md).

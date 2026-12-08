@@ -19,7 +19,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"ks-intercom-gateway/src/gateway"
+	"intercom-gateway/src/gateway"
 )
 
 // The relay's frame types, as docs/Relay.md and relay.go spell them.
@@ -250,7 +250,7 @@ func TestRelayInfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr := gateway.NewManager(store, 0, 0)
-	mgr.Relay().SetSlug("fbee05c1_ks_intercom_gateway")
+	mgr.Relay().SetSlug("fbee05c1_intercom_gateway")
 	srv := httptest.NewServer(gateway.NewUI(store, mgr, &gateway.LogBuffer{}))
 	t.Cleanup(srv.Close)
 	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/relay/info", nil)
@@ -260,7 +260,7 @@ func TestRelayInfo(t *testing.T) {
 	}
 	defer res.Body.Close()
 	var info map[string]string
-	if err := json.NewDecoder(res.Body).Decode(&info); err != nil || info["slug"] != "fbee05c1_ks_intercom_gateway" {
+	if err := json.NewDecoder(res.Body).Decode(&info); err != nil || info["slug"] != "fbee05c1_intercom_gateway" {
 		t.Fatalf("info: %v %v", info, err)
 	}
 }

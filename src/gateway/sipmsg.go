@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"ks-intercom-gateway/src/audio"
+	"intercom-gateway/src/audio"
 )
 
 type hdr struct{ name, value string }
@@ -381,7 +381,7 @@ func buildSDP(ip string, port int, pt uint8, sess, ver uint32) []byte {
 	case audio.G722:
 		name = "G722"
 	}
-	return []byte(fmt.Sprintf("v=0\r\no=- %d %d IN IP4 %s\r\ns=ks-intercom-gateway\r\nc=IN IP4 %s\r\nt=0 0\r\nm=audio %d RTP/AVP %d\r\na=rtpmap:%d %s/8000\r\na=ptime:20\r\na=sendrecv\r\n",
+	return []byte(fmt.Sprintf("v=0\r\no=- %d %d IN IP4 %s\r\ns=intercom-gateway\r\nc=IN IP4 %s\r\nt=0 0\r\nm=audio %d RTP/AVP %d\r\na=rtpmap:%d %s/8000\r\na=ptime:20\r\na=sendrecv\r\n",
 		sess, ver, ip, ip, port, pt, pt, name))
 }
 

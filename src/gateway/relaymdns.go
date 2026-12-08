@@ -56,8 +56,8 @@ func IntercomAnnouncement(id, name, version string, port int, tls bool, ip net.I
 // app's slug on the home network and can reach the relay through Home
 // Assistant from outside: PTR, SRV, TXT (id, slug, version) and A.
 func GatewayAnnouncement(id, slug, version string, ip net.IP, ttl uint32) []byte {
-	inst := "ks-gw-" + id + "." + gatewayService
-	host := "ks-gw-" + id + ".local"
+	inst := "intercom-gw-" + id + "." + gatewayService
+	host := "intercom-gw-" + id + ".local"
 	b := []byte{0, 0, 0x84, 0, 0, 0, 0, 4, 0, 0, 0, 0}
 	b = dnsRecord(b, gatewayService, 12, 1, ttl, dnsName(nil, inst))
 	srv := binary.BigEndian.AppendUint16([]byte{0, 0, 0, 0}, 8099)

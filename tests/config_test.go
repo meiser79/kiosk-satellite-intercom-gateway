@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"ks-intercom-gateway/src/gateway"
+	"intercom-gateway/src/gateway"
 )
 
 // Bridges are kept by name, case and umlauts aside, whatever order the UI

@@ -1,6 +1,6 @@
-# Kiosk Satellite Intercom Gateway (`ks-intercom-gateway`)
+# Intercom Gateway for Kiosk Satellite (`intercom-gateway`)
 
-Project page: <https://github.com/meiser79/kiosk-satellite-intercom-gateway>
+Project page: <https://github.com/meiser79/intercom-gateway>
 
 Gateway **SIP → Kiosk Satellite Intercom**. An Asterisk account becomes an extension; when someone calls it, one or more kiosks ring. Whoever answers first talks to the caller.
 
@@ -43,9 +43,9 @@ repository.yaml      Home Assistant repository descriptor (this repo is a single
 
 ## Installation
 
-**Home Assistant (repository):** add <https://github.com/meiser79/kiosk-satellite-intercom-gateway> under *Settings → Apps → App store → Repositories*, then install *Kiosk Satellite Intercom Gateway*.
+**Home Assistant (repository):** add <https://github.com/meiser79/intercom-gateway> under *Settings → Apps → App store → Repositories*, then install *Intercom Gateway for Kiosk Satellite*.
 
-**Home Assistant (local):** create the folder `/addons/ks_intercom_gateway/` (Samba/SSH), copy the contents of this repository into it, refresh *Local apps* in the app store, install, start.
+**Home Assistant (local):** create the folder `/addons/intercom_gateway/` (Samba/SSH), copy the contents of this repository into it, refresh *Local apps* in the app store, install, start.
 
 ## Asterisk (PJSIP)
 A normal extension, for example:
@@ -83,7 +83,7 @@ The tests start a simulated PBX (REGISTER with digest, INVITE, RTP, BYE) and sim
 ## Protocol
 The gateway reimplements Kiosk Satellite's intercom protocol (it does not copy its code): HMAC-SHA256 token (`"intercom:"+KEY`, 60 s, single use), `GET /api/intercom/identity`, `POST /api/intercom/call`, signals `POST /api/intercom/call/<id>`, audio over WebSocket in 80 ms PCM16 frames. The key is a signing secret, not an encryption key; encryption is the kiosks' TLS setting (neither side checks certificates).
 
-The relay adds a WebSocket at `/relay/tunnel` behind ingress that carries the intercom's TCP connections as frames, and mDNS announcements of the gateway (`_ks-intercom-gw._tcp`, with its app slug) and of each intercom in the tunnel; see [docs/Relay.md](docs/Relay.md).
+The relay adds a WebSocket at `/relay/tunnel` behind ingress that carries the intercom's TCP connections as frames, and mDNS announcements of the gateway (`_intercom-gw._tcp`, with its app slug) and of each intercom in the tunnel; see [docs/Relay.md](docs/Relay.md).
 
 ## License
 Copyright 2026 Peter Meiser
