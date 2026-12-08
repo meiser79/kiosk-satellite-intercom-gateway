@@ -1,5 +1,5 @@
 name: Intercom Gateway for Kiosk Satellite
-version: "0.2.0"
+version: "0.3.0"
 slug: intercom_gateway
 description: Rings Kiosk Satellite intercoms when an Asterisk/SIP account is called.
 url: https://github.com/meiser79/intercom-gateway
