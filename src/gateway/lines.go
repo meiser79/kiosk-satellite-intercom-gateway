@@ -48,6 +48,9 @@ type lineCaller struct {
 	Address string `json:"address"`
 	Port    int    `json:"port"`
 	TLS     bool   `json:"tls"`
+	// Reconnects: the intercom opens its sockets again after it lost them,
+	// and the call is held for it (resume.go).
+	Reconnects bool `json:"reconnects"`
 }
 
 // lineCall is one call to a line.
@@ -55,7 +58,7 @@ type lineCall struct {
 	id     string
 	line   Line
 	caller lineCaller
-	host   string // where the caller's signals go: where its request came from
+	host   string // where the caller's signals go: where its request came from; under Manager.mu, as caller.Port
 	since  time.Time
 	cancel context.CancelFunc
 	audio  chan *websocket.Conn
@@ -90,14 +93,19 @@ func (m *Manager) LineHandler(lineID string) http.Handler {
 			m.lineAudio(w, req, strings.TrimPrefix(req.URL.Path, audioPrefix))
 		case req.Method == http.MethodPost && strings.HasPrefix(req.URL.Path, prefix):
 			var body struct {
-				Action string `json:"action"`
+				Action string     `json:"action"`
+				From   resumeFrom `json:"from"`
 			}
 			if err := json.NewDecoder(io.LimitReader(req.Body, 1<<16)).Decode(&body); err != nil {
 				http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
 				return
 			}
-			if !m.lineSignal(w, req, strings.TrimPrefix(req.URL.Path, prefix), body.Action) {
-				http.Error(w, `{"error":"no such call"}`, http.StatusNotFound)
+			if !m.lineSignal(w, req, strings.TrimPrefix(req.URL.Path, prefix), body.Action, body.From) {
+				if body.Action == "resume" {
+					resumeGone(w)
+				} else {
+					http.Error(w, `{"error":"no such call"}`, http.StatusNotFound)
+				}
 			}
 		default:
 			http.NotFound(w, req)
@@ -122,7 +130,7 @@ func (m *Manager) lineIdentity(w http.ResponseWriter, req *http.Request, lineID 
 	}
 	writeLineJSON(w, http.StatusOK, map[string]any{
 		"id": LineID(cfg.GatewayID, l.ID), "name": l.Name, "version": "intercom-gateway/" + Version,
-		"enabled": true, "key": KeyFingerprint(cfg.IntercomKey), "dnd": false, "video": false,
+		"enabled": true, "key": KeyFingerprint(cfg.IntercomKey), "dnd": false, "video": false, "resume": true,
 		"endpoint": map[string]any{"port": port, "tls": tls},
 	})
 }
@@ -250,7 +258,10 @@ func (m *Manager) runLine(ctx context.Context, c *lineCall, ua *SIPUA, cfg Confi
 		if c.caller.TLS {
 			sch = "https"
 		}
-		u := sch + "://" + net.JoinHostPort(c.host, strconv.Itoa(c.caller.Port)) + "/api/intercom/call/" + c.id
+		m.mu.Lock()
+		host, port := c.host, c.caller.Port // a resume may move them
+		m.mu.Unlock()
+		u := sch + "://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/api/intercom/call/" + c.id
 		if code, _, err := ic.post(sctx, u, c.id, map[string]string{"action": action}); err != nil || code != http.StatusOK {
 			log.Printf("line %q: %q: %s not delivered (HTTP %d, %v)", c.line.Name, c.caller.Name, action, code, err)
 		}
@@ -284,27 +295,63 @@ func (m *Manager) runLine(ctx context.Context, c *lineCall, ua *SIPUA, cfg Confi
 	}
 	m.mu.Lock()
 	c.state = "in_call"
+	reconnects := c.caller.Reconnects
 	m.mu.Unlock()
-	l := newLink(conn)
-	l.onAudio = rtp.PushFromKiosk
-	l.start()
-	rtp.Start(l.send)
-	select {
-	case <-sip.Done():
-		log.Printf("line %q: the PBX ended %q's call (%s)", c.line.Name, c.caller.Name, sip.Reason())
-		l.close()
-		signal("hangup")
-	case <-l.ended:
-		sip.Hangup()
-	case <-ctx.Done():
-		l.close()
-		sip.Hangup()
+	voice := &callVoice{onAudio: rtp.PushFromKiosk}
+	if reconnects {
+		voice.ping = resumePing
+	}
+	l := voice.use(conn)
+	rtp.Start(voice.send)
+	var hold *time.Timer
+	var held <-chan time.Time
+	for {
+		select {
+		case <-sip.Done():
+			log.Printf("line %q: the PBX ended %q's call (%s)", c.line.Name, c.caller.Name, sip.Reason())
+			voice.close()
+			signal("hangup")
+			return
+		case <-ctx.Done():
+			voice.close()
+			sip.Hangup()
+			return
+		case conn := <-c.audio:
+			// The caller reconnected, also before its old socket was seen to go.
+			if hold != nil {
+				hold.Stop()
+				hold, held = nil, nil
+				log.Printf("line %q: %q is back", c.line.Name, c.caller.Name)
+			} else {
+				log.Printf("line %q: %q reconnected its audio", c.line.Name, c.caller.Name)
+			}
+			l = voice.use(conn)
+		case <-held:
+			log.Printf("line %q: %q did not come back", c.line.Name, c.caller.Name)
+			sip.Hangup()
+			signal("hangup")
+			return
+		case <-l.ended:
+			m.mu.Lock()
+			reconnects = c.caller.Reconnects
+			m.mu.Unlock()
+			if !reconnects || !l.lost() {
+				sip.Hangup()
+				return
+			}
+			if hold == nil {
+				log.Printf("line %q: %q's audio was lost, holding the call", c.line.Name, c.caller.Name)
+				hold = time.NewTimer(ResumeGrace)
+				held = hold.C
+			}
+			l = &link{ended: make(chan struct{})} // waits for the next socket
+		}
 	}
 }
 
 // lineSignal takes the caller's signals for a call to a line; false when the
 // call is not one.
-func (m *Manager) lineSignal(w http.ResponseWriter, req *http.Request, id string, action string) bool {
+func (m *Manager) lineSignal(w http.ResponseWriter, req *http.Request, id string, action string, moved resumeFrom) bool {
 	m.mu.Lock()
 	c, key := m.lineCalls[id], m.cfg.IntercomKey
 	m.mu.Unlock()
@@ -319,6 +366,29 @@ func (m *Manager) lineSignal(w http.ResponseWriter, req *http.Request, id string
 	switch action {
 	case "hangup", "cancel", "decline", "missed":
 		c.cancel()
+	case "resume":
+		// The caller changed network: its signals go where this came from,
+		// to the port it names, and it opens its audio socket again.
+		host, ok := resumeHost(req, moved)
+		if !ok {
+			writeLineJSON(w, http.StatusBadRequest, map[string]string{"status": "invalid"})
+			return true
+		}
+		m.mu.Lock()
+		if moved.TLS != c.caller.TLS {
+			m.mu.Unlock()
+			writeLineJSON(w, http.StatusConflict, map[string]string{"status": "tls"})
+			return true
+		}
+		c.host, c.caller.Port, c.caller.Reconnects = host, moved.Port, true
+		state := c.state
+		m.mu.Unlock()
+		if state == "calling" {
+			state = "ringing" // as the callee: the PBX still rings
+		}
+		log.Printf("line %q: %q moved to %s", c.line.Name, c.caller.Name, net.JoinHostPort(host, strconv.Itoa(moved.Port)))
+		writeLineJSON(w, http.StatusOK, map[string]string{"status": "resumed", "state": state})
+		return true
 	}
 	writeLineJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	return true
@@ -355,7 +425,7 @@ func (m *Manager) lineAudio(w http.ResponseWriter, req *http.Request, id string)
 	select {
 	case c.audio <- conn:
 	default:
-		conn.Close() // a second socket for the same call
+		conn.Close() // one is waiting already
 	}
 }
 

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 type regStatus struct {
@@ -156,12 +158,18 @@ func (m *Manager) onReg(user, state, detail string) {
 type leg struct {
 	id     string
 	kiosk  Kiosk
-	info   *kioskInfo
-	status string // written under run.mu, which the status page reads it under
+	info   *kioskInfo // under run.mu: a resume moves it
+	status string     // written under run.mu, which the status page reads it under
 	run    *callRun
+	// reconnects: the callee said it opens its sockets again after a change
+	// of network, and the call is held for it (resume.go). Under run.mu.
+	reconnects bool
 }
 
 func (l *leg) setStatus(s string) { l.run.mu.Lock(); l.status = s; l.run.mu.Unlock() }
+
+// target is where the leg's kiosk is reached now.
+func (l *leg) target() *kioskInfo { l.run.mu.Lock(); defer l.run.mu.Unlock(); return l.info }
 
 type legEvent struct {
 	leg    *leg
@@ -178,8 +186,10 @@ type callRun struct {
 	legs   []*leg
 	since  time.Time
 
-	mu    sync.Mutex // guards state and the legs' status
-	state string
+	mu     sync.Mutex // guards state, winner and the legs' status, info and reconnects
+	state  string
+	winner *leg                 // the leg in the call
+	audio  chan *websocket.Conn // the winner's audio socket again, after a resume
 }
 
 func (r *callRun) setState(s string) { r.mu.Lock(); r.state = s; r.mu.Unlock() }
@@ -203,7 +213,8 @@ func (m *Manager) onInvite(c *SIPCall) {
 		c.Reject(503, "Service Unavailable")
 		return
 	}
-	r := &callRun{m: m, c: c, br: *br, cfg: cfg, ic: ic, events: make(chan legEvent, 32), since: time.Now(), state: "calling"}
+	r := &callRun{m: m, c: c, br: *br, cfg: cfg, ic: ic, events: make(chan legEvent, 32), since: time.Now(), state: "calling",
+		audio: make(chan *websocket.Conn, 1)}
 	// The legs are there before the status page can see the run.
 	for _, k := range r.br.Kiosks {
 		r.legs = append(r.legs, &leg{id: randHex(8), kiosk: k, run: r})
@@ -257,7 +268,9 @@ func (r *callRun) inviteLegs(kind string) {
 				log.Printf("call %s: %s: %v", r.c.callID, l.kiosk.Name, err)
 				return
 			}
+			r.mu.Lock()
 			l.info = info
+			r.mu.Unlock()
 			if why := r.ic.check(info); why != "" {
 				l.setStatus(why)
 				return
@@ -266,7 +279,10 @@ func (r *callRun) inviteLegs(kind string) {
 			if info.CallTLS {
 				port = r.m.sigTLSPort
 			}
-			l.setStatus(r.ic.invite(ctx, info, l.id, kind, routeIP(info.Host, info.CallPort), port, r.c.CallerLabel()))
+			st, reconnects := r.ic.invite(ctx, info, l.id, kind, routeIP(info.Host, info.CallPort), port, r.c.CallerLabel())
+			r.mu.Lock()
+			l.status, l.reconnects = st, reconnects
+			r.mu.Unlock()
 			if kind == "call" && (l.status == "ringing" || l.status == "auto") {
 				r.c.Ringing()
 				r.setState("ringing")
@@ -298,13 +314,17 @@ func rejectFor(legs []*leg) (int, string) {
 
 func (r *callRun) cancelLegs(except *leg) {
 	for _, l := range r.legs {
-		if l == except || l.info == nil || !(l.status == "ringing" || l.status == "auto") {
+		info := l.target()
+		r.mu.Lock()
+		ringing := l.status == "ringing" || l.status == "auto"
+		r.mu.Unlock()
+		if l == except || info == nil || !ringing {
 			continue
 		}
 		go func(l *leg) {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
-			_ = r.ic.signal(ctx, l.info, l.id, "cancel")
+			_ = r.ic.signal(ctx, info, l.id, "cancel")
 		}(l)
 	}
 }
@@ -421,7 +441,7 @@ func (r *callRun) openAudio(legs []*leg) ([]*link, []*leg) {
 	ch := make(chan res, len(legs))
 	for _, l := range legs {
 		go func(l *leg) {
-			conn, err := r.ic.dialAudio(ctx, l.info, l.id)
+			conn, err := r.ic.dialAudio(ctx, l.target(), l.id)
 			if err != nil {
 				log.Printf("call %s: audio %s: %v", r.c.callID, l.kiosk.Name, err)
 				ch <- res{l, nil}
@@ -441,7 +461,7 @@ func (r *callRun) openAudio(legs []*leg) ([]*link, []*leg) {
 			go func(l *leg) {
 				c2, c := context.WithTimeout(context.Background(), 4*time.Second)
 				defer c()
-				_ = r.ic.signal(c2, l.info, l.id, "hangup")
+				_ = r.ic.signal(c2, l.target(), l.id, "hangup")
 			}(x.l)
 		}
 	}
@@ -453,12 +473,16 @@ func (r *callRun) hangupKiosks(legs []*leg) {
 		go func(l *leg) {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
-			_ = r.ic.signal(ctx, l.info, l.id, "hangup")
+			_ = r.ic.signal(ctx, l.target(), l.id, "hangup")
 		}(l)
 	}
 }
 
 func (r *callRun) session(rtp *rtpSession, links []*link, legs []*leg, announce bool) {
+	if !announce {
+		r.callSession(rtp, links[0], legs[0])
+		return
+	}
 	r.setState("in_call")
 	log.Printf("call %s: in call with %d kiosk(s)", r.c.callID, len(links))
 	if !announce {
@@ -517,20 +541,96 @@ func (r *callRun) session(rtp *rtpSession, links []*link, legs []*leg, announce 
 	log.Printf("call %s: finished after %s", r.c.callID, time.Since(r.since).Round(time.Second))
 }
 
+// callSession carries a call with the kiosk that answered until one side ends
+// it. A callee that said it reconnects is pinged, and a socket it lost
+// without an end holds the call for ResumeGrace until its next one comes.
+func (r *callRun) callSession(rtp *rtpSession, first *link, l *leg) {
+	r.mu.Lock()
+	r.state, r.winner = "in_call", l
+	reconnects := l.reconnects
+	r.mu.Unlock()
+	log.Printf("call %s: in call with %s", r.c.callID, l.kiosk.Name)
+	voice := &callVoice{onAudio: rtp.PushFromKiosk}
+	if reconnects {
+		voice.ping = resumePing
+	}
+	k := voice.take(first)
+	rtp.Start(voice.send)
+	var hold *time.Timer
+	var held <-chan time.Time
+	defer func() {
+		if hold != nil {
+			hold.Stop()
+		}
+		log.Printf("call %s: finished after %s", r.c.callID, time.Since(r.since).Round(time.Second))
+	}()
+	for {
+		select {
+		case <-r.c.Done():
+			voice.close()
+			r.hangupKiosks([]*leg{l})
+			return
+		case ev := <-r.events:
+			// A kiosk's hangup ends the call even when its audio socket hangs,
+			// as it may through the relay over mobile data.
+			if ev.leg == l && ev.action == "hangup" {
+				log.Printf("call %s: %s hung up", r.c.callID, l.kiosk.Name)
+				r.c.Hangup()
+				voice.close()
+				return
+			}
+		case conn := <-r.audio:
+			if hold != nil {
+				hold.Stop()
+				hold, held = nil, nil
+				log.Printf("call %s: %s is back", r.c.callID, l.kiosk.Name)
+			} else {
+				log.Printf("call %s: %s reconnected its audio", r.c.callID, l.kiosk.Name)
+			}
+			k = voice.use(conn)
+		case <-held:
+			log.Printf("call %s: %s did not come back", r.c.callID, l.kiosk.Name)
+			r.c.Hangup()
+			r.hangupKiosks([]*leg{l})
+			return
+		case <-k.ended:
+			r.mu.Lock()
+			reconnects = l.reconnects
+			r.mu.Unlock()
+			if !reconnects || !k.lost() {
+				r.c.Hangup()
+				return
+			}
+			if hold == nil {
+				log.Printf("call %s: %s's audio was lost, holding the call", r.c.callID, l.kiosk.Name)
+				hold = time.NewTimer(ResumeGrace)
+				held = hold.C
+			}
+			k = &link{ended: make(chan struct{})} // waits for the next socket
+		}
+	}
+}
+
 // ---- callbacks from the kiosks --------------------------------------------------
 
 // SignalHandler serves what a kiosk tells us about a call: answer, decline,
 // missed or hangup, as POST /api/intercom/call/<id> with our own token.
 func (m *Manager) SignalHandler() http.Handler {
 	const prefix = "/api/intercom/call/"
+	const audioPrefix = "/api/intercom/audio/"
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, audioPrefix) {
+			m.bridgeAudio(w, req, strings.TrimPrefix(req.URL.Path, audioPrefix))
+			return
+		}
 		if req.Method != http.MethodPost || !strings.HasPrefix(req.URL.Path, prefix) {
 			http.NotFound(w, req)
 			return
 		}
 		id := strings.TrimPrefix(req.URL.Path, prefix)
 		var body struct {
-			Action string `json:"action"`
+			Action string     `json:"action"`
+			From   resumeFrom `json:"from"`
 		}
 		if err := json.NewDecoder(io.LimitReader(req.Body, 1<<16)).Decode(&body); err != nil {
 			http.Error(w, `{"error":"invalid JSON"}`, http.StatusBadRequest)
@@ -540,10 +640,18 @@ func (m *Manager) SignalHandler() http.Handler {
 		l, key := m.legs[id], m.cfg.IntercomKey
 		m.mu.Unlock()
 		if l == nil {
+			if body.Action == "resume" {
+				resumeGone(w)
+				return
+			}
 			http.Error(w, `{"error":"no such call"}`, http.StatusNotFound)
 			return
 		}
 		tok := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+		if body.Action == "resume" {
+			m.bridgeResume(w, req, l, key, tok, body.From)
+			return
+		}
 		if !m.ver.Verify(key, tok, id) {
 			http.Error(w, `{"error":"refused"}`, http.StatusForbidden)
 			return
@@ -555,6 +663,82 @@ func (m *Manager) SignalHandler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
+}
+
+// bridgeResume moves a bridge's call to where the callee is now: it changed
+// network, and its signals and the audio socket go there from now on. Only
+// the callee itself moves it, and only a call that rings or runs.
+func (m *Manager) bridgeResume(w http.ResponseWriter, req *http.Request, l *leg, key, tok string, moved resumeFrom) {
+	r := l.run
+	info := l.target()
+	if from, ok := m.ver.VerifyFrom(key, tok, l.id); !ok || info == nil || from != info.ID {
+		http.Error(w, `{"error":"refused"}`, http.StatusForbidden)
+		return
+	}
+	if r.br.Mode == "announce" {
+		http.Error(w, `{"error":"an announcement"}`, http.StatusForbidden)
+		return
+	}
+	host, ok := resumeHost(req, moved)
+	if !ok {
+		writeLineJSON(w, http.StatusBadRequest, map[string]string{"status": "invalid"})
+		return
+	}
+	r.mu.Lock()
+	state := ""
+	switch {
+	case r.state == "ringing" && (l.status == "ringing" || l.status == "auto"):
+		state = "calling" // as the caller: the callee still rings
+	case r.state == "in_call" && r.winner == l:
+		state = "in_call"
+	}
+	if state == "" {
+		r.mu.Unlock()
+		resumeGone(w)
+		return
+	}
+	if moved.TLS != l.info.CallTLS {
+		r.mu.Unlock()
+		writeLineJSON(w, http.StatusConflict, map[string]string{"status": "tls"})
+		return
+	}
+	next := *l.info
+	next.Host, next.CallPort = host, moved.Port
+	l.info, l.reconnects = &next, true
+	r.mu.Unlock()
+	log.Printf("call %s: %s moved to %s", r.c.callID, l.kiosk.Name, net.JoinHostPort(host, strconv.Itoa(moved.Port)))
+	writeLineJSON(w, http.StatusOK, map[string]string{"status": "resumed", "state": state})
+}
+
+// bridgeAudio takes the audio socket the callee of a bridge's call opens
+// again after a resume: GET /api/intercom/audio/<id> on the signal ports.
+func (m *Manager) bridgeAudio(w http.ResponseWriter, req *http.Request, id string) {
+	m.mu.Lock()
+	l, key := m.legs[id], m.cfg.IntercomKey
+	m.mu.Unlock()
+	if l == nil {
+		http.Error(w, `{"error":"refused"}`, http.StatusForbidden)
+		return
+	}
+	r := l.run
+	info := l.target()
+	r.mu.Lock()
+	live := r.state == "in_call" && r.winner == l
+	r.mu.Unlock()
+	from, ok := m.ver.VerifyFrom(key, req.URL.Query().Get("token"), id)
+	if !ok || !live || info == nil || from != info.ID {
+		http.Error(w, `{"error":"refused"}`, http.StatusForbidden)
+		return
+	}
+	conn, err := lineUpgrader.Upgrade(w, req, nil)
+	if err != nil {
+		return
+	}
+	select {
+	case r.audio <- conn:
+	default:
+		conn.Close() // one is waiting already
+	}
 }
 
 // ---- status and tests -----------------------------------------------------------

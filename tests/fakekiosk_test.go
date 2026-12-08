@@ -22,7 +22,8 @@ type fakeKiosk struct {
 	key string
 	// answer | decline | dnd | ring (rings, nobody answers) | slow (like ring,
 	// but takes 2 s to say so) | hangup (answers, then hangs up by signal and
-	// leaves its audio socket open, as a hanging link would)
+	// leaves its audio socket open, as a hanging link would) | reconnects
+	// (answers, and says it reconnects after a change of network)
 	mode    string
 	chk     tokenChecker
 	calls   chan string // kind of each call received
@@ -31,11 +32,19 @@ type fakeKiosk struct {
 	ended   chan struct{}
 	signals chan string // cancel / hangup from the gateway
 	closed  atomic.Bool
+	invites chan invite          // each call as it came
+	conns   chan *websocket.Conn // each audio socket the gateway opened
+}
+
+type invite struct {
+	call string
+	from map[string]any
 }
 
 func newFakeKiosk(t *testing.T, key, mode string) *fakeKiosk {
 	k := &fakeKiosk{t: t, key: key, mode: mode, calls: make(chan string, 4), names: make(chan string, 4),
-		frames: make(chan []byte, 256), ended: make(chan struct{}, 2), signals: make(chan string, 8)}
+		frames: make(chan []byte, 256), ended: make(chan struct{}, 2), signals: make(chan string, 8),
+		invites: make(chan invite, 4), conns: make(chan *websocket.Conn, 4)}
 	up := websocket.Upgrader{}
 	k.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -59,10 +68,11 @@ func newFakeKiosk(t *testing.T, key, mode string) *fakeKiosk {
 			}
 			k.calls <- b.Kind
 			k.names <- fmt.Sprint(b.From["name"])
+			k.invites <- invite{b.Call, b.From}
 			if mode == "slow" {
 				time.Sleep(2 * time.Second)
 			}
-			json.NewEncoder(w).Encode(map[string]string{"status": "ringing"})
+			json.NewEncoder(w).Encode(map[string]any{"status": "ringing", "reconnects": mode == "reconnects"})
 			if mode == "ring" || mode == "slow" {
 				return
 			}
@@ -88,6 +98,7 @@ func newFakeKiosk(t *testing.T, key, mode string) *fakeKiosk {
 			if err != nil {
 				return
 			}
+			k.conns <- c
 			go k.audio(c)
 		default:
 			http.NotFound(w, r)

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -181,8 +182,11 @@ func (c *icClient) post(ctx context.Context, rawURL, callID string, body any) (i
 // selfPort is the gateway's callback port matching the kiosk's TLS setting.
 // callerName is what the kiosk shows as the caller: the SIP caller id.
 // It returns the kiosk's status word: ringing, auto, listening, busy, dnd,
-// off, key, tls, refused or unreachable.
-func (c *icClient) invite(ctx context.Context, info *kioskInfo, callID, kind, selfAddr string, selfPort int, callerName string) string {
+// off, key, tls, refused or unreachable, and whether the callee said it
+// reconnects after a change of network. A call says "resume" in from: the
+// gateway takes the callee back then, as a kiosk that reports resume in its
+// identity does; an intercom asks no identity of the gateway.
+func (c *icClient) invite(ctx context.Context, info *kioskInfo, callID, kind, selfAddr string, selfPort int, callerName string) (string, bool) {
 	if callerName == "" {
 		callerName = c.selfName
 	}
@@ -190,20 +194,24 @@ func (c *icClient) invite(ctx context.Context, info *kioskInfo, callID, kind, se
 		"id": c.selfID, "name": callerName, "address": selfAddr, "port": selfPort,
 		"version": "intercom-gateway/" + Version, "tls": info.CallTLS,
 	}
+	if kind == "call" {
+		from["resume"] = true
+	}
 	code, out, err := c.post(ctx, info.baseURL()+"/api/intercom/call", callID,
 		map[string]any{"call": callID, "kind": kind, "from": from})
 	switch {
 	case err != nil:
-		return "unreachable"
+		return "unreachable", false
 	case code == http.StatusForbidden:
-		return "key"
+		return "key", false
 	case code == http.StatusConflict || code == http.StatusUpgradeRequired:
-		return "tls"
+		return "tls", false
 	}
+	reconnects, _ := out["reconnects"].(bool)
 	if st, _ := out["status"].(string); st != "" {
-		return st
+		return st, reconnects && kind == "call"
 	}
-	return "failed"
+	return "failed", false
 }
 
 func (c *icClient) signal(ctx context.Context, info *kioskInfo, callID, action string) error {
@@ -242,6 +250,11 @@ type link struct {
 	ended   chan struct{} // closed when the socket is gone
 	endOnce sync.Once
 	onAudio func([]byte) // frames from the kiosk's microphone
+	// ping, when set before start, pings the socket this often; a socket
+	// that answers nothing for twice as long is taken for dead.
+	ping   time.Duration
+	gotEnd atomic.Bool // the other side said end
+	ours   atomic.Bool // this side ended it, or the other side hung up by signal
 }
 
 func newLink(conn *websocket.Conn) *link {
@@ -263,7 +276,21 @@ func (l *link) send(frame []byte) {
 	}
 }
 
-func (l *link) close() { l.once.Do(func() { close(l.quit) }) }
+func (l *link) close() {
+	l.ours.Store(true)
+	l.once.Do(func() { close(l.quit) })
+}
+
+// lost is whether the link ended without an end from either side: its
+// network changed, or a ping went unanswered.
+func (l *link) lost() bool { return !l.gotEnd.Load() && !l.ours.Load() }
+
+// drop lets go of a link a new socket replaced, without an end: the other
+// side reconnected and its call goes on.
+func (l *link) drop() {
+	l.ours.Store(true)
+	l.conn.Close()
+}
 
 // hangup ends the link because the kiosk said it hung up: it counts as ended
 // at once, and its socket is cut if the goodbye does not get through in time.
@@ -279,8 +306,19 @@ func (l *link) writer() {
 		l.conn.Close()
 		return
 	}
+	var ping <-chan time.Time
+	if l.ping > 0 {
+		t := time.NewTicker(l.ping)
+		defer t.Stop()
+		ping = t.C
+	}
 	for {
 		select {
+		case <-ping:
+			if err := l.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(l.ping)); err != nil {
+				l.conn.Close()
+				return
+			}
 		case f := <-l.out:
 			if err := l.conn.WriteMessage(websocket.BinaryMessage, f); err != nil {
 				l.conn.Close()
@@ -298,11 +336,19 @@ func (l *link) writer() {
 
 func (l *link) reader() {
 	defer l.markEnded()
+	alive := func() {}
+	if l.ping > 0 {
+		alive = func() { _ = l.conn.SetReadDeadline(time.Now().Add(2 * l.ping)) }
+		l.conn.SetPongHandler(func(string) error { alive(); return nil })
+	}
+	alive()
 	for {
 		typ, data, err := l.conn.ReadMessage()
 		if err != nil {
+			l.conn.Close()
 			return
 		}
+		alive()
 		switch typ {
 		case websocket.BinaryMessage:
 			if l.onAudio != nil {
@@ -313,6 +359,7 @@ func (l *link) reader() {
 				Type string `json:"type"`
 			}
 			if json.Unmarshal(data, &m) == nil && m.Type == "end" {
+				l.gotEnd.Store(true)
 				return
 			}
 		}
