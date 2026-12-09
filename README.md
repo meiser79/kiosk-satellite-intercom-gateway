@@ -16,6 +16,7 @@ Asterisk ── SIP/RTP (G.722 or G.711) ──▶ Gateway ── HTTP + WebSock
 - Kiosks are found over mDNS (`_kiosk-satellite._tcp`) and assigned to a bridge from the list; a kiosk added that way is called at the address it announces now, so a new DHCP lease does not break it. Kiosks in other networks can still be entered by hand.
 - Configuration page: intercom key (input only, never sent back), PBX, kiosks on the network, bridges, a "Test" button per kiosk, status and log.
 - **Relay for calls away from home:** the [Intercom Satellite](https://github.com/meiser79/intercom-satellite) app for Android and the [Intercom Satellite Desktop App](https://github.com/meiser79/intercom-satellite-desktop) for Linux connect through Home Assistant (ingress, long-lived token) and then call the kiosks, and are called by them and by the bridges, over mobile data or any other network. No open port and no VPN; the gateway stands in for the intercom on the LAN. Setup in [DOCS.md](DOCS.md), design in [docs/Relay.md](docs/Relay.md).
+- **Getting started:** [docs/Onboarding.md](docs/Onboarding.md) walks through the app, the gateway and calls away from home, step by step.
 - **Calling out:** lines, extra kiosks the kiosks and intercoms can call, at home and through the relay; the gateway puts each call through to the line's number on the PBX, from a bridge's SIP account.
 - A Home Assistant app: the page opens through ingress, only HA administrators can change the settings, the configuration lives in `app_config`.
 
@@ -36,6 +37,7 @@ src/gateway/         configuration store, SIP user agent, intercom client, call 
 src/audio/           G.722, G.711 and 8 kHz <-> 16 kHz conversion
 tests/               black-box tests: fake PBX and fake kiosk, fake intercom for the relay, protocol vectors
 docs/Relay.md        how the relay for intercoms away from home works
+docs/Onboarding.md   step-by-step guide: the app, the gateway, calls away from home
 DOCS.md              user guide, shown in Home Assistant
 config.yaml          Home Assistant app manifest (the Dockerfile builds ./src)
 repository.yaml      Home Assistant repository descriptor (this repo is a single-app repository)
