@@ -24,15 +24,15 @@ Intercom Satellite should call kiosks and take their calls outside the home Wi-F
 On the road, the intercom opens a single WebSocket tunnel to the gateway. On the LAN, the gateway stands in for the intercom; to the kiosks it looks like an ordinary peer.
 
 ```
-                 wss, internet              ingress                 LAN
-┌─────────────────┐       ┌───────────────────┐       ┌─────────────────┐       ┌─────────────────┐
-│ Intercom, away     │ ◀───▶ │ Home Assistant    │ ◀───▶ │ Gateway app     │ ◀───▶ │ Kiosks          │
-│ tunnel client   │       │ Nabu Casa / proxy │       │ tunnel endpoint │       │ Kiosk Satellite │
-│ local proxy     │       │ TLS + sign-in     │       │ mDNS for intercoms │       │ unchanged       │
-│ server :2324    │       │ ingress           │       │ port P per intercom│       │                 │
-└─────────────────┘       └───────────────────┘       └─────────────────┘       └─────────────────┘
-        ┆                                                                               ▲
-        └┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ on the home Wi-Fi: direct, as today ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┘
+               wss, internet                  ingress                         LAN
+┌────────────────┐       ┌───────────────────┐       ┌─────────────────────┐       ┌─────────────────┐
+│ Intercom, away │ ◀───▶ │ Home Assistant    │ ◀───▶ │ Gateway app         │ ◀───▶ │ Kiosks          │
+│ tunnel client  │       │ Nabu Casa / proxy │       │ tunnel endpoint     │       │ Kiosk Satellite │
+│ local proxy    │       │ TLS + sign-in     │       │ mDNS for intercoms  │       │ unchanged       │
+│ server :2324   │       │ ingress           │       │ port P per intercom │       │                 │
+└────────────────┘       └───────────────────┘       └─────────────────────┘       └─────────────────┘
+         ┆                                                                                  ▲
+         └┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ on the home Wi-Fi: direct, as today ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┘
 ```
 
 Only the app and the gateway are new. On the home Wi-Fi the app connects to the kiosks directly, as it does today.
@@ -139,9 +139,14 @@ A reverse proxy in front of Home Assistant can close the tunnel when nothing pas
 
 - **NGINX Home Assistant SSL proxy app:** Its template (`nginx.conf.gtpl` in `home-assistant/app-nginx-proxy`) sets no `proxy_read_timeout`, so nginx's default of 60 seconds applies. A tunnel that is quiet for 60 seconds would be closed.
 - **Fix without changing the app:** The template includes a file of your own in its server block, and `location /` inherits its settings:
-    1. In the NGINX app's configuration, set `customize.active: true`; `default: nginx_proxy_default*.conf` can stay.
-    2. Create `/share/nginx_proxy_default_relay.conf` with `proxy_read_timeout 600s;` and `proxy_send_timeout 600s;`.
+    1. Create the folder `/share/nginx_proxy/` and in it `nginx_proxy_default_relay.conf` with these two lines:
+       ```nginx
+       proxy_read_timeout 600s;
+       proxy_send_timeout 600s;
+       ```
+    2. In the NGINX app's configuration, set `customize.active: true`, `default: nginx_proxy/nginx_proxy_default*.conf` and `servers: nginx_proxy/servers/*.conf`, so the file is not read a second time as a server of its own.
     3. Restart the NGINX app.
+    4. Step by step: [Onboarding.md](Onboarding.md#reverse-proxy-raise-the-timeouts-not-with-nabu-casa).
 - **Effect:** Quiet connections then last 10 minutes instead of 60 seconds. The HA frontend is not affected, since it pings more often anyway.
 - **Fallback:** The gateway's ping interval is configurable. Pinging every 50 seconds works without changing the proxy, but wakes the intercom each time and costs noticeable battery.
 - **Documentation:** The gateway's docs describe this setting for the NGINX app; other proxies need the same kind of change.

@@ -55,8 +55,17 @@ pauses by itself.
 ### What you need
 
 - Home Assistant reachable from outside over `https://`, with WebSockets (Nabu Casa does this).
-- Behind your own NGINX: `proxy_read_timeout 600s;` (and `proxy_send_timeout 600s;`) for Home
-  Assistant. With the default of 60 s, a quiet tunnel drops every minute or so.
+- Behind your own NGINX, both timeouts raised for Home Assistant; with the default of 60 s, a
+  quiet tunnel drops every minute or so:
+  ```
+  proxy_read_timeout 600s;
+  proxy_send_timeout 600s;
+  ```
+  With the *NGINX Home Assistant SSL proxy* app, put these two lines into
+  `/share/nginx_proxy/nginx_proxy_default_relay.conf`, set `customize` → `active: true`,
+  `default: nginx_proxy/nginx_proxy_default*.conf` and `servers: nginx_proxy/servers/*.conf` in
+  the app's configuration and restart it. Step by step in
+  [docs/Onboarding.md](https://github.com/meiser79/intercom-gateway/blob/main/docs/Onboarding.md#reverse-proxy-raise-the-timeouts-not-with-nabu-casa).
 - A Home Assistant user for the intercom. It does not have to be an administrator, and the gateway
   does not have to show in the sidebar. Create a **long-lived access token** for it under
   *Profile → Security*.
@@ -102,6 +111,6 @@ kiosks are reached directly.* when it pauses.
 | The gateway refused the intercom: the intercom key differs. | The intercom key in the app and the gateway. |
 | Home Assistant answered with HTTP … | The address: it is the one you open Home Assistant at from outside. |
 | The connection to the gateway failed. | That the gateway is up to date. |
-| Connected, but drops every minute | `proxy_read_timeout` in your reverse proxy (see above). |
+| Connected, but drops every minute | `proxy_read_timeout` and `proxy_send_timeout` in your reverse proxy (see above). |
 
 How the relay works is described in [docs/Relay.md](https://github.com/meiser79/intercom-gateway/blob/main/docs/Relay.md).

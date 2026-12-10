@@ -166,12 +166,32 @@ With the gateway installed, Intercom Satellite also reaches the kiosks over mobi
 
 ### What you need
 
-- Home Assistant reachable from outside over `https://`, with WebSockets: Nabu Casa does this out of the box.
-- Behind your own NGINX, raise the timeouts for Home Assistant, or a quiet connection drops every minute:
-  ```
-  proxy_read_timeout 600s;
-  proxy_send_timeout 600s;
-  ```
+- Home Assistant reachable from outside over `https://`, with WebSockets. With Nabu Casa this works as it is and you can skip the next section.
+- Without Nabu Casa, a reverse proxy in front of Home Assistant, usually NGINX, with longer timeouts as described next.
+
+### Reverse proxy: raise the timeouts (not with Nabu Casa)
+
+Between calls the connection from the phone to the gateway stays quiet for long stretches. NGINX closes a connection after 60 seconds without data, both reading and sending, so the relay drops about every minute and connects again. Raise both timeouts to 10 minutes:
+
+```nginx
+proxy_read_timeout 600s;
+proxy_send_timeout 600s;
+```
+
+**With the NGINX app in Home Assistant** (*NGINX Home Assistant SSL proxy*, the official app from the Home Assistant app store, the usual choice for remote access with your own domain, e.g. together with *Duck DNS* or *Let's Encrypt*):
+
+1. If it is not installed yet: **Settings → Apps → App store → NGINX Home Assistant SSL proxy → Install**, then set it up as its own documentation describes (domain, certificate, `trusted_proxies` in Home Assistant's `configuration.yaml`).
+2. Create the folder **`/share/nginx_proxy/`** and in it the file **`nginx_proxy_default_relay.conf`** with the two lines above. The `share` folder is reachable over the *Samba share* app (network share `share`), the *Terminal & SSH* app (`/share`), or the *Studio Code Server* app.
+3. In the NGINX app's **Configuration** tab, set `customize` → `active` to `true`, `default` to `nginx_proxy/nginx_proxy_default*.conf`, so the file is found in the new folder, and `servers` to `nginx_proxy/servers/*.conf`, so the file is not read a second time as an extra server:
+   ```yaml
+   customize:
+     active: true
+     default: nginx_proxy/nginx_proxy_default*.conf
+     servers: nginx_proxy/servers/*.conf
+   ```
+4. **Save** and **Restart** the NGINX app, then check its **Log** for errors.
+
+The app includes this file in the `server` block for your Home Assistant domain, so both timeouts apply to everything it proxies to Home Assistant, the gateway's relay included.
 
 ### Set it up
 
@@ -206,7 +226,7 @@ A call carries on when the phone leaves the Wi-Fi: it shows *Reconnecting …* f
 | *The gateway app is not known yet.* | Connect to the home Wi-Fi once, or paste the slug. |
 | *The gateway app was not found.* | The slug, and that the gateway is installed and started. |
 | *The gateway refused the phone: the intercom key differs.* | Same key in the app and the gateway. |
-| The relay connects, but drops every minute | `proxy_read_timeout` in your reverse proxy. |
+| The relay connects, but drops every minute | `proxy_read_timeout` and `proxy_send_timeout` in your reverse proxy, see [Reverse proxy: raise the timeouts](#reverse-proxy-raise-the-timeouts-not-with-nabu-casa). |
 
 ## More
 
